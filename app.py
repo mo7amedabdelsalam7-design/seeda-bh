@@ -378,7 +378,8 @@ def _detect_store_name_from_url(raw_url: str) -> str:
     host_map = {
         "noon.com": "نون",
         "extra.com": "إكسترا البحرين",
-        "namshi.com": "نمشي",
+        "namshi.com": "نمشي البحرين",
+        "iherb.com": "iHerb",
         "microless.com": "ميكروليس",
         "bahrain.microless.com": "ميكروليس البحرين",
         "bahrain.alershadonline.com": "الإرشاد البحرين",
@@ -440,7 +441,7 @@ def _normalize_extracted_image_url(raw_img: Any, base_url: str) -> Optional[str]
     if isinstance(raw_img, (list, tuple)):
         return next((u for x in raw_img if (u := _normalize_extracted_image_url(x, base_url))), None)
     if isinstance(raw_img, dict):
-        return next((u for k in ("url", "contentUrl", "src", "@id") if (u := _normalize_extracted_image_url(raw_img.get(k), base_url))), None)
+        return next((u for k in ("url", "contentUrl", "src", "@id", "imageUrl", "image_url", "large", "original", "full") if (u := _normalize_extracted_image_url(raw_img.get(k), base_url))), None)
     if not raw_img or not isinstance(raw_img, str) or not raw_img.strip():
         return None
     try:
@@ -506,7 +507,7 @@ def _extract_product_fields_from_json_object(payload: Any, base_url: str = "") -
 
     title_keys = ("name", "productname", "producttitle", "displayname", "title", "label")
     image_keys = ("image", "images", "imageurl", "imageurls", "thumbnail", "mainimage", "primaryimage", "featuredimage", "picture")
-    price_keys = ("price", "currentprice", "saleprice", "sellingprice", "specialprice", "finalprice", "offerprice", "pricevalue", "discountedprice", "amount", "lowprice")
+    price_keys = ("saleprice", "currentprice", "sellingprice", "specialprice", "finalprice", "offerprice", "discountedprice", "price", "pricevalue", "amount", "lowprice")
     currency_keys = ("pricecurrency", "currency", "currencycode", "currency_code")
     product_id_keys = ("sku", "productid", "itemid", "catalogsku", "variantid")
 
@@ -663,6 +664,9 @@ class _ProductMetaParser(HTMLParser):
             for k in ("property", "name", "itemprop"):
                 if a.get(k) and a.get("content"):
                     self.meta.setdefault(a[k].lower(), a["content"])
+        elif tag != "meta" and a.get("itemprop") and (a.get("content") or a.get("href") or a.get("src")):
+            for prop in str(a["itemprop"]).lower().split():
+                self.meta.setdefault(prop, a.get("content") or a.get("href") or a.get("src"))
         elif tag == "link" and "image_src" in str(a.get("rel", "")).lower():
             self.meta.setdefault("image_src", a.get("href"))
         elif tag in {"img", "source"}:
@@ -719,7 +723,11 @@ def _extract_meta_title_price_image(html_text: str, base_url: str = "") -> tuple
             reverse=True,
         )
         image = next(
-            (v for raw, _alt, _cls in ranked_images if (v := _normalize_extracted_image_url(raw, base_url))),
+            (v for raw, alt, cls in ranked_images
+             if not re.search(r"logo|icon|banner|sprite|payment|placeholder", raw + " " + alt + " " + cls, re.I)
+             and (re.search(r"product|gallery|main-image|zoom|pdp", cls, re.I)
+                  or (title and alt and len(alt) >= 5 and (alt.lower() in title.lower() or title.lower() in alt.lower())))
+             and (v := _normalize_extracted_image_url(raw, base_url))),
             None,
         )
     price = next((v for k in ("product:price:amount", "price", "twitter:data1", "price:amount") if (v := _parse_price_number(meta.get(k))) is not None), None)
@@ -819,7 +827,7 @@ def _fetch_product_html(target: str, headers: dict[str, str]) -> tuple[str, str]
             target = urljoin(target, hdr["location"])
             continue
         if status != 200:
-            raise ValueError("تعذر تحميل الصفحة")
+            raise ValueError(f"تعذر تحميل الصفحة (HTTP {status})")
         charset = re.search(r"charset=([\w-]+)", hdr.get("content-type", ""), re.I)
         try:
             return content.decode(charset.group(1) if charset else "utf-8", errors="replace"), target
@@ -1170,6 +1178,17 @@ def _extra_locale_alternate_url(target: str) -> Optional[str]:
         return None
 
 
+def _namshi_locale_alternate_url(target: str) -> Optional[str]:
+    p = urlsplit(target)
+    if p.path.startswith("/bahrain-ar/"):
+        path = p.path.replace("/bahrain-ar/", "/bahrain-en/", 1)
+    elif p.path.startswith("/bahrain-en/"):
+        path = p.path.replace("/bahrain-en/", "/bahrain-ar/", 1)
+    else:
+        return None
+    return urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
+
+
 def _fetch_rendered_product_data(target: str, headers: dict[str, str]) -> dict[str, Any]:
     """
     Render a JavaScript storefront as a fallback.
@@ -1464,10 +1483,12 @@ def _fetch_rendered_product_data(target: str, headers: dict[str, str]) -> dict[s
 def _fallback_product_title_from_url(target: str, store_name: str) -> str:
     try:
         parts = [unquote(x) for x in (urlparse(target).path or "").split("/") if x]
-        if parts and re.fullmatch(r"\d{5,}|[A-Z0-9]{8,}", parts[-1], re.I):
-            parts = parts[:-1]
-        if parts and parts[-1].lower() in {"p", "dp", "product", "products", "item"}:
-            parts = parts[:-1]
+        while parts and (parts[-1].lower() in {"p", "dp", "product", "products", "item"}
+                         or re.fullmatch(r"\d{5,}", parts[-1])
+                         or (re.fullmatch(r"[A-Za-z0-9]{8,}", parts[-1]) and any(c.isdigit() for c in parts[-1]))):
+            parts.pop()
+        if len(parts) == 1 and re.fullmatch(r"(?:bahrain|uae|saudi)-(?:ar|en)|(?:ar|en)-bh|pr", parts[0], re.I):
+            parts = []
         slug = parts[-1] if parts else ""
         slug = re.sub(r"[-_]+", " ", slug)
         slug = re.sub(r"\s+", " ", slug).strip()
@@ -1483,7 +1504,7 @@ def _infer_currency_from_url(target: str, host: str) -> str:
     lower_url = (target or "").lower()
     lower_host = (host or "").lower()
     path = (urlparse(target).path or "").lower()
-    if ".bh" in lower_host or "/ar-bh/" in path or "/en-bh/" in path or "bahrain" in lower_url:
+    if lower_host.endswith(".bh") or lower_host == "bh.iherb.com" or "/ar-bh/" in path or "/en-bh/" in path or "bahrain" in lower_url:
         return "BHD"
     if ".eg" in lower_host or "/ar-eg/" in path or "egypt" in lower_url:
         return "EGP"
@@ -1506,7 +1527,7 @@ def _infer_currency_from_url(target: str, host: str) -> str:
     return "USD"
 
 
-def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
+def _scrape_product_direct(raw_url: str) -> dict[str, Any]:
     target = (raw_url or "").strip()
     if target.startswith("//"):
         target = "https:" + target
@@ -1589,10 +1610,10 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
     render_error = ""
     if needs_render:
         rendered = _fetch_rendered_product_data(target, headers)
-        if is_extra and not (
+        if (is_extra or host == "namshi.com" or host.endswith(".namshi.com")) and not (
             rendered.get("product_title") and rendered.get("image_url") and rendered.get("price") is not None
         ):
-            alternate = _extra_locale_alternate_url(target)
+            alternate = _extra_locale_alternate_url(target) if is_extra else _namshi_locale_alternate_url(target)
             if alternate:
                 alternate_rendered = _fetch_rendered_product_data(alternate, headers)
                 for key in ("product_title", "image_url", "price", "currency", "title_extracted", "final_url", "source"):
@@ -1638,6 +1659,122 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
         result["price"] = round(float(price), 3)
     return result
 
+
+
+
+# Catalog fallback: products already collected by Seeda can supply an exact,
+# timestamped Bahrain-market observation, never an approximate title match.
+_CATALOG_FRESH_SECONDS = 7200
+_TRACKING_QUERY_KEYS = {"gclid", "fbclid", "msclkid", "yclid"}
+
+
+def _catalog_url_identity(raw_url: str):
+    try:
+        p = urlsplit(raw_url)
+        if p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password:
+            return None
+        host = p.hostname.lower().removeprefix("www.")
+        if p.port not in (None, 80, 443):
+            return None
+        path = p.path.rstrip("/") or "/"
+        query = tuple(sorted((k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+                             if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_KEYS))
+        parts = [x for x in path.split("/") if x]
+        # Match the store's product ID across language versions, not across markets.
+        if host == "extra.com" and parts and parts[0] in {"ar-bh", "en-bh"}:
+            if len(parts) >= 3 and parts[-2] == "p" and re.fullmatch(r"\d{6,}", parts[-1]):
+                return (host, "bh-product", parts[-1], query)
+        if host == "namshi.com" and parts and parts[0] in {"bahrain-ar", "bahrain-en"}:
+            ids = [x for x in parts[1:] if re.fullmatch(r"[A-Za-z0-9]{12,32}", x) and any(c.isdigit() for c in x)]
+            if len(ids) == 1:
+                return (host, "bh-product", ids[0].upper(), query)
+        return (host, "path", path, query)
+    except (ValueError, TypeError):
+        return None
+
+
+def _catalog_product_observation(raw_url: str, min_observed_at: float = 0) -> dict[str, Any]:
+    key = _catalog_url_identity(raw_url)
+    if not key:
+        return {}
+    host, kind, ident, _query = key
+    # Only a bounded set of candidate URLs; confirm the full identity in Python.
+    # Escape LIKE wildcards in user-controlled strings.
+    def esc(value):
+        return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    patterns = []
+    for scheme in ("https://", "http://"):
+        for prefix in ("", "www."):
+            origin = esc(scheme + prefix + host)
+            if kind == "bh-product":
+                patterns.append(origin + "/%" + esc(ident.lower()) + "%")
+            else:
+                patterns.append(origin + esc(ident.lower()) + "%")
+    conn = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        where = " OR ".join("LOWER(product_url) LIKE ? ESCAPE '!'" for _ in patterns)
+        cur.execute(_sql(conn, "SELECT sku, store, name, image_url, product_url, current_price, updated_at, in_stock FROM products WHERE (" + where + ") ORDER BY updated_at DESC LIMIT 100"), patterns)
+        matches = []
+        for row in cur.fetchall():
+            item = _row_to_dict(row)
+            if _catalog_url_identity(str(item.get("product_url") or "")) != key:
+                continue
+            # The existing catalog is denominated in BHD; don't use other markets.
+            if not str(item.get("store") or "").endswith("_bh"):
+                continue
+            matches.append(item)
+        if not matches:
+            return {}
+        # Avoid selecting a different catalog variant if multiple SKUs disagree.
+        if len({str(x.get("sku")) for x in matches}) > 1:
+            return {}
+        item = matches[0]
+        stamp = float(item.get("updated_at") or 0)
+        age = time.time() - stamp
+        price = _parse_price_number(item.get("current_price"))
+        title = str(item.get("name") or "").strip()[:180]
+        raw_image = str(item.get("image_url") or "").strip()
+        image = (_normalize_extracted_image_url(raw_image, str(item.get("product_url") or raw_url)) or "") if raw_image.startswith(("https://", "http://", "//")) else ""
+        fresh = (0 <= age <= _CATALOG_FRESH_SECONDS and stamp >= float(min_observed_at or 0)
+                 and bool(item.get("in_stock")) and price is not None and bool(title))
+        result = {"product_title": title, "title_extracted": bool(title), "image_url": image,
+                  "currency": "BHD", "observed_at": stamp,
+                  "store_name": STORE_META.get(str(item.get("store") or ""), {}).get("label") or _detect_store_name_from_url(raw_url)}
+        if fresh:
+            result.update(ok=True, price=price, source="seeda_catalog")
+        return result
+    except Exception:
+        logging.exception("Catalog fallback failed for host=%s", host)
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def scrape_product_from_url(raw_url: str, min_observed_at: float = 0) -> dict[str, Any]:
+    # Keep the existing direct extractor for all stores. A catalog reading is
+    # a separate, explicitly labelled observation when direct extraction fails.
+    try:
+        result = _scrape_product_direct(raw_url)
+    except Exception as exc:
+        logging.warning("Product extraction failed: %s", type(exc).__name__)
+        result = {"ok": False, "error": "تعذّر قراءة بيانات المنتج مؤقتاً."}
+    if result.get("ok") and result.get("price") is not None and result.get("title_extracted") and result.get("image_url"):
+        return result
+    catalog = _catalog_product_observation(raw_url, min_observed_at)
+    if catalog.get("ok") and not (result.get("ok") and result.get("price") is not None):
+        logging.info("Using exact catalog observation for host=%s", _catalog_url_identity(raw_url)[0])
+        return catalog
+    # A matching old catalog row may fill missing descriptive metadata, never price.
+    if catalog:
+        if not result.get("title_extracted") and catalog.get("product_title"):
+            result["product_title"] = catalog["product_title"]
+            result["title_extracted"] = True
+        if not result.get("image_url") and catalog.get("image_url"):
+            result["image_url"] = catalog["image_url"]
+    return result
 
 
 def send_target_telegram_alert(chat_id: str, message_html: str) -> bool:
@@ -1946,7 +2083,7 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
     stats = {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0}
 
     try:
-        cur.execute(_sql(conn, "SELECT * FROM watched_targets WHERE COALESCE(is_active, 1) = 1" + (" AND user_id = ?" if user_id is not None else "") + " ORDER BY COALESCE(last_checked_at, 0) ASC LIMIT 120"), (user_id,) if user_id is not None else ())
+        cur.execute(_sql(conn, "SELECT watched_targets.*, (SELECT MAX(l.checked_at) FROM watched_price_logs l WHERE l.target_id = watched_targets.id AND l.source_kind = 'target') AS last_price_at FROM watched_targets WHERE COALESCE(is_active, 1) = 1" + (" AND user_id = ?" if user_id is not None else "") + " ORDER BY COALESCE(last_checked_at, 0) ASC LIMIT 120"), (user_id,) if user_id is not None else ())
         targets = [_row_to_dict(r) for r in cur.fetchall()]
     except Exception:
         targets = []
@@ -1962,7 +2099,8 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
         linked_tg = _get_linked_telegram_for_user(conn, u_id)
         chat_id = str(linked_tg.get("telegram_chat_id") or "")
 
-        res = scrape_product_from_url(url_str)
+        last_price_at = float(t.get("last_price_at") or 0)
+        res = scrape_product_from_url(url_str, min_observed_at=last_price_at)
         if not res.get("ok") or res.get("price") is None:
             try:
                 refreshed_title = (
@@ -1970,20 +2108,24 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
                     if res.get("title_extracted") else ""
                 )
                 refreshed_image = str(res.get("image_url") or "").strip()
+                if prev_price is not None:
+                    refreshed_title = "" if t.get("product_title") else refreshed_title
+                    refreshed_image = "" if t.get("image_url") else refreshed_image
                 cur.execute(
                     _sql(
                         conn,
                         """
                         UPDATE watched_targets
-                        SET last_status = 'error', last_error = ?, last_checked_at = ?,
+                        SET last_status = ?, last_error = ?, last_checked_at = ?,
                             image_url = COALESCE(NULLIF(?, ''), image_url),
                             product_title = COALESCE(NULLIF(?, ''), product_title)
                         WHERE id = ?
                         """,
                     ),
                     (
+                        "retry" if prev_price is not None else "pending",
                         str(res.get("error") or "تعذّر قراءة السعر؛ ستستمر المحاولات")[:240],
-                        now,
+                        time.time(),
                         refreshed_image,
                         refreshed_title,
                         t_id,
@@ -1995,6 +2137,10 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
             continue
 
         new_price = float(res["price"])
+        now = time.time()
+        observed_at = float(res.get("observed_at") or now)
+        status = "catalog" if res.get("source") == "seeda_catalog" else "ok"
+        new_observation = not last_price_at or observed_at > last_price_at
         curr_code = str(res.get("currency") or t.get("currency") or _infer_currency_from_url(url_str, urlparse(url_str).hostname or ""))
         store_lbl = str(res.get("store_name") or t.get("store_name") or "متجر")
         extracted_title = str(res.get("product_title") or "").strip()
@@ -2005,22 +2151,22 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
         )
         prod_image = str(res.get("image_url") or t.get("image_url") or "")
 
-        try:
-            cur.execute(
-                _sql(
-                    conn,
-                    """
-                    INSERT INTO watched_price_logs (target_id, user_id, source_kind, ref_key, price, currency, checked_at)
-                    VALUES (?, ?, 'target', ?, ?, ?, ?)
-                    """,
-                ),
-                (t_id, u_id, str(t_id), new_price, curr_code, now),
-            )
-        except Exception:
-            pass
+        if new_observation:
+            try:
+                cur.execute(
+                    _sql(conn, "INSERT INTO watched_price_logs (target_id, user_id, source_kind, ref_key, price, currency, checked_at) VALUES (?, ?, 'target', ?, ?, ?, ?)"),
+                    (t_id, u_id, str(t_id), new_price, curr_code, observed_at),
+                )
+            except Exception:
+                logging.exception("Target price history insert failed for id=%s", t_id)
+                try:
+                    getattr(conn, "conn", conn).rollback()
+                except Exception:
+                    logging.exception("Target transaction rollback failed")
+                continue
 
         new_notified_price = last_notified
-        if (not t.get("currency") or str(t["currency"]).upper() == curr_code.upper()) and _should_notify_price_change(prev_price, new_price, last_notified, notify_on):
+        if new_observation and (not t.get("currency") or str(t["currency"]).upper() == curr_code.upper()) and _should_notify_price_change(prev_price, new_price, last_notified, notify_on):
             assert prev_price is not None
             diff_val = round(new_price - prev_price, 3)
             pct_val = round((abs(diff_val) / prev_price) * 100, 1) if prev_price > 0 else 0.0
@@ -2045,12 +2191,12 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
                     UPDATE watched_targets
                     SET store_name = ?, product_title = ?, image_url = ?, currency = ?,
                         current_price = ?, last_notified_price = ?, telegram_chat_id = ?,
-                        last_status = 'ok', last_error = NULL,
+                        last_status = ?, last_error = NULL,
                         last_checked_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
                 ),
-                (store_lbl, prod_title, prod_image, curr_code, new_price, new_notified_price, chat_id, now, now, t_id),
+                (store_lbl, prod_title, prod_image, curr_code, new_price, new_notified_price, chat_id, status, now, now, t_id),
             )
             conn.commit()
         except Exception:
@@ -2143,7 +2289,7 @@ def _background_monitor_loop() -> None:
         try:
             run_price_monitoring_cycle()
         except Exception:
-            pass
+            logging.exception("Background price monitoring cycle failed")
         _MONITOR_STOP_EVENT.wait(max(60, PRICE_CHECK_INTERVAL_SECONDS))
 
 
@@ -2528,7 +2674,7 @@ def _get_user_targets(user_id: int) -> list[dict[str, Any]]:
     cur = conn.cursor()
     try:
         cur.execute(
-            _sql(conn, "SELECT * FROM watched_targets WHERE user_id = ? ORDER BY created_at DESC"),
+            _sql(conn, "SELECT watched_targets.*, (SELECT MAX(l.checked_at) FROM watched_price_logs l WHERE l.target_id = watched_targets.id AND l.source_kind = 'target') AS last_price_at FROM watched_targets WHERE user_id = ? ORDER BY created_at DESC"),
             (int(user_id),),
         )
         rows = []
@@ -2536,6 +2682,9 @@ def _get_user_targets(user_id: int) -> list[dict[str, Any]]:
             d = _row_to_dict(raw_r)
             d["checked_ago"] = format_time_ago(d.get("last_checked_at"))
             d["added_ago"] = format_time_ago(d.get("created_at"))
+            d["last_price_ago"] = format_time_ago(d["last_price_at"]) if d.get("last_price_at") else None
+            if d.get("last_status") not in {"ok", "catalog"}:
+                d["last_status"] = "retry" if d.get("current_price") is not None else "pending"
             d["current_price_fmt"] = (
                 f"{float(d['current_price']):.3f} {html.escape(str(d.get('currency') or 'BHD'))}"
                 if d.get("current_price") is not None
@@ -2744,7 +2893,7 @@ async def api_targets_add(request: Request):
             return JSONResponse(status_code=400, content={"ok": False, "error": "اربط حساب تيليجرام أولاً"})
 
         cur.execute(
-            _sql(conn, "SELECT * FROM watched_targets WHERE user_id = ? AND product_url = ?"),
+            _sql(conn, "SELECT watched_targets.*, (SELECT MAX(l.checked_at) FROM watched_price_logs l WHERE l.target_id = watched_targets.id AND l.source_kind = 'target') AS last_price_at FROM watched_targets WHERE user_id = ? AND product_url = ?"),
             (user_id, raw_url),
         )
         existing = cur.fetchone()
@@ -2764,7 +2913,7 @@ async def api_targets_add(request: Request):
                     },
                 )
 
-        scraped = await run_in_threadpool(scrape_product_from_url, raw_url)
+        scraped = await run_in_threadpool(scrape_product_from_url, raw_url, min_observed_at=float(existing_data.get("last_price_at") or 0))
         now = time.time()
         store_name = str(scraped.get("store_name") or _detect_store_name_from_url(raw_url))
         extracted_title = str(scraped.get("product_title") or "").strip()[:180]
@@ -2776,9 +2925,12 @@ async def api_targets_add(request: Request):
         )
         prod_image = str(scraped.get("image_url") or existing_data.get("image_url") or "").strip()
         curr_price = float(scraped["price"]) if scraped.get("ok") and scraped.get("price") is not None else None
-        curr_code = str(scraped.get("currency") or existing_data.get("currency") or _infer_currency_from_url(raw_url, parsed.hostname or ""))
-        status_txt = "ok" if curr_price is not None else "pending"
-        err_txt = None if status_txt == "ok" else str(
+        if curr_price is None and existing_data.get("current_price") is not None:
+            prod_title = str(existing_data.get("product_title") or prod_title)
+            prod_image = str(existing_data.get("image_url") or prod_image)
+        curr_code = str((existing_data.get("currency") if curr_price is None else scraped.get("currency")) or scraped.get("currency") or existing_data.get("currency") or _infer_currency_from_url(raw_url, parsed.hostname or ""))
+        status_txt = ("catalog" if scraped.get("source") == "seeda_catalog" else "ok") if curr_price is not None else ("retry" if existing_data.get("current_price") is not None else "pending")
+        err_txt = None if status_txt in {"ok", "catalog"} else str(
             scraped.get("error") or "تم حفظ الرابط، وسيعاد فحص بيانات المنتج والسعر تلقائياً."
         )[:240]
         if curr_price is None:
@@ -2843,7 +2995,8 @@ async def api_targets_add(request: Request):
             cur.execute(_sql(conn, "SELECT id AS new_id FROM watched_targets WHERE user_id = ? AND product_url = ?"), (user_id, raw_url))
             t_id = int(_row_to_dict(cur.fetchone()).get("new_id") or 0)
 
-        if curr_price is not None and t_id > 0:
+        observed_at = float(scraped.get("observed_at") or now)
+        if curr_price is not None and t_id > 0 and observed_at > float(existing_data.get("last_price_at") or 0):
             cur.execute(
                 _sql(
                     conn,
@@ -2852,7 +3005,7 @@ async def api_targets_add(request: Request):
                     VALUES (?, ?, 'target', ?, ?, ?, ?)
                     """,
                 ),
-                (t_id, user_id, str(t_id), curr_price, curr_code, now),
+                (t_id, user_id, str(t_id), curr_price, curr_code, observed_at),
             )
 
         conn.commit()
@@ -3163,9 +3316,11 @@ def page_targets(request: Request):
             grid.innerHTML = data.items.map(item => {
                 const statusBadge = item.last_status === 'ok'
                     ? `<span class="badge-real">🟢 نشط</span>`
-                    : item.last_status === 'pending'
-                        ? `<span class="badge-promo">🕓 جاري قراءة بيانات المنتج</span>`
-                        : `<span class="badge-promo">⚠️ ${escapeHtml(item.last_error || 'سيعاد الفحص تلقائياً')}</span>`;
+                    : item.last_status === 'catalog'
+                        ? `<span class="badge-real">🔄 سعر من صيدة</span>`
+                        : item.current_price != null
+                            ? `<span class="badge-promo" title="${escapeHtml(item.last_error || '')}">آخر سعر محفوظ • إعادة المحاولة</span>`
+                            : `<span class="badge-promo" title="${escapeHtml(item.last_error || '')}">🕓 بانتظار أول قراءة</span>`;
                 const modeLabel = item.notify_on === 'drop_only' ? 'نزول السعر فقط' : 'أي تغيير في السعر';
                 const imgSrc = (item.image_url && /^https?:\/\//i.test(item.image_url)) ? item.image_url : '/favicon.svg';
                 return `
@@ -3176,7 +3331,8 @@ def page_targets(request: Request):
                             <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(item.product_title || '')}" loading="lazy" onerror="this.onerror=null; this.src='/favicon.svg';" />
                         </div>
                         <div class="deal-body">
-                            <div class="deal-cat">آخر فحص: ${escapeHtml(item.checked_ago || 'الآن')}</div>
+                            <div class="deal-cat">آخر محاولة: ${escapeHtml(item.checked_ago || 'الآن')}</div>
+                            ${item.last_price_ago ? `<div class="deal-cat">آخر سعر مقروء: ${escapeHtml(item.last_price_ago)}</div>` : ''}
                             <h3 class="deal-title" title="${escapeHtml(item.product_title || item.product_url)}">${escapeHtml(item.product_title || item.product_url)}</h3>
                             <div class="price-row" style="background:var(--bg-input); padding:9px 11px; border-radius:11px; border:1px solid var(--border-color); justify-content:space-between;">
                                 <span class="price-now">${escapeHtml(item.current_price_fmt)}</span>
@@ -3217,7 +3373,7 @@ def page_targets(request: Request):
                     showToast('⚠️ ' + (d.error || 'تعذرت الإضافة'));
                 } else {
                     urlInp.value = '';
-                    showToast(d.initial_price_read ? '✅ تمت إضافة المنتج وبدأت مراقبة السعر!' : '🕓 تم حفظ الرابط، وسيواصل النظام محاولة قراءة المنتج والسعر تلقائياً.');
+                    showToast(d.last_status === 'catalog' ? '✅ تمت الإضافة باستخدام آخر قراءة من صيدة' : d.initial_price_read ? '✅ تمت إضافة المنتج وبدأت مراقبة السعر!' : '🕓 تم حفظ الرابط، وسيواصل النظام محاولة قراءة المنتج والسعر تلقائياً.');
                     await loadTargets();
                 }
             } catch (err) {
