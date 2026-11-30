@@ -1,17 +1,50 @@
 import html
+import hashlib
+import hmac
+import ipaddress
+import logging
+import secrets
+import socket
+from html.parser import HTMLParser
+import json
 import os
+import re
 import struct
+import smtplib
+import threading
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 import time
+import uuid
 import zlib
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
-from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+try:
+    from PIL import Image, ImageOps
+except Exception:
+    Image = None
+    ImageOps = None
+
+try:
+    from image_service import compress_image as _service_compress_image
+except Exception:
+    _service_compress_image = None
+
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 import requests
+import urllib3
 import uvicorn
 
 from google_auth import get_current_user, get_db, is_pg, setup_google_auth
@@ -22,6 +55,9 @@ STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 MICROLESS_IMAGES_DIR = STATIC_DIR / "images" / "microless"
 MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+USED_UPLOADS_DIR = STATIC_DIR / "uploads" / "used"
+USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
 AIVI_IMAGE_PATH = STATIC_DIR / "aivi_bh.png"
 SOKO_IMAGE_PATH = STATIC_DIR / "soko_bh.png"
 TALABAT_MART_IMAGE_PATH = STATIC_DIR / "talabat_mart_bh.png"
@@ -35,6 +71,57 @@ MINISO_IMAGE_PATH = STATIC_DIR / "miniso_bh.png"
 AFFILIATE_PARAM = "utm_source"
 AFFILIATE_CODE = ""
 TELEGRAM_CHANNEL_URL = "https://t.me/+FN5Lg1E3z0MyYWY0"
+
+BAHRAIN_AREAS = [
+    "المنامة",
+    "المحرق",
+    "الرفاع",
+    "مدينة حمد",
+    "مدينة عيسى",
+    "السيف",
+    "الجفير",
+    "العدلية",
+    "سترة",
+    "البديع",
+    "سار",
+    "الجنبية",
+    "توبلي",
+    "سند",
+    "جدحفص",
+    "الحد",
+    "قلالي",
+    "عراد",
+    "البسيتين",
+    "أم الحصم",
+    "الزلاق",
+    "عوالي",
+    "درة البحرين",
+    "ديار المحرق",
+    "أمواج",
+    "مناطق أخرى في البحرين",
+]
+
+USED_CATEGORIES = [
+    "موبايلات وتابلت",
+    "لابتوبات وكمبيوتر",
+    "ألعاب وبلايستيشن",
+    "ساعات ذكية وإكسسوارات",
+    "أجهزة منزلية وكهربائية",
+    "كاميرات وتصوير",
+    "صوتيات وسماعات",
+    "إكسسوارات سيارات",
+    "أثاث وديكور",
+    "رياضة وهوايات",
+    "أخرى",
+]
+
+USED_CONDITIONS = {
+    "like_new": "كسر زيرو / شبه جديد",
+    "excellent": "نظيف جداً (ممتاز)",
+    "good": "مستعمل — بحالة جيدة",
+    "fair": "مقبول / يحتاج صيانة بسيطة",
+}
+
 ALLOWED_PROXY_HOSTS = {
     "cdn.microless.com",
     "bahrain.microless.com",
@@ -137,6 +224,13 @@ STORE_META = {
     "miniso_bh": {"label": "مينيسو البحرين", "badge": "MINISO", "decimals": 3, "logo": "/static/miniso_bh.png", "accent": "#E11D2E", "text_dark": False},
 }
 
+_SUMMARY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SUMMARY_CACHE_TTL = 45.0
+
+
+def _invalidate_summary_cache() -> None:
+    _SUMMARY_CACHE.clear()
+
 
 def _create_png_bytes(width: int = 128, height: int = 128, bg_rgb: tuple[int, int, int] = (17, 24, 39), accent_rgb: tuple[int, int, int] = (255, 42, 68)) -> bytes:
     def chunk(tag: bytes, data: bytes) -> bytes:
@@ -163,85 +257,49 @@ def _create_png_bytes(width: int = 128, height: int = 128, bg_rgb: tuple[int, in
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
-def ensure_aivi_bh_image() -> None:
+def _ensure_store_placeholder_img(path: Path, bg_rgb: tuple[int, int, int], accent_rgb: tuple[int, int, int]) -> None:
     try:
-        if AIVI_IMAGE_PATH.exists() and AIVI_IMAGE_PATH.stat().st_size > 100:
+        if path.exists() and path.stat().st_size > 100:
             return
-        AIVI_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (17, 24, 39), (225, 29, 72)))
+        path.write_bytes(_create_png_bytes(128, 128, bg_rgb, accent_rgb))
     except Exception:
         pass
+
+
+def ensure_aivi_bh_image() -> None:
+    _ensure_store_placeholder_img(AIVI_IMAGE_PATH, (17, 24, 39), (225, 29, 72))
 
 
 def ensure_soko_bh_image() -> None:
-    try:
-        if SOKO_IMAGE_PATH.exists() and SOKO_IMAGE_PATH.stat().st_size > 100:
-            return
-        SOKO_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (15, 23, 42), (56, 189, 248)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(SOKO_IMAGE_PATH, (15, 23, 42), (56, 189, 248))
 
 
 def ensure_talabat_mart_bh_image() -> None:
-    try:
-        if TALABAT_MART_IMAGE_PATH.exists() and TALABAT_MART_IMAGE_PATH.stat().st_size > 100:
-            return
-        TALABAT_MART_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (24, 24, 27), (255, 90, 0)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(TALABAT_MART_IMAGE_PATH, (24, 24, 27), (255, 90, 0))
 
 
 def ensure_flormar_bh_image() -> None:
-    try:
-        if FLORMAR_IMAGE_PATH.exists() and FLORMAR_IMAGE_PATH.stat().st_size > 100:
-            return
-        FLORMAR_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (31, 16, 26), (225, 29, 72)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(FLORMAR_IMAGE_PATH, (31, 16, 26), (225, 29, 72))
 
 
 def ensure_ninja_bh_image() -> None:
-    try:
-        if NINJA_IMAGE_PATH.exists() and NINJA_IMAGE_PATH.stat().st_size > 100:
-            return
-        NINJA_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (18, 16, 36), (124, 58, 237)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(NINJA_IMAGE_PATH, (18, 16, 36), (124, 58, 237))
 
 
 def ensure_asq_bh_image() -> None:
-    try:
-        if ASQ_IMAGE_PATH.exists() and ASQ_IMAGE_PATH.stat().st_size > 100:
-            return
-        ASQ_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (38, 22, 12), (217, 119, 6)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(ASQ_IMAGE_PATH, (38, 22, 12), (217, 119, 6))
 
 
 def ensure_almajed4oud_bh_image() -> None:
-    try:
-        if ALMAJED_IMAGE_PATH.exists() and ALMAJED_IMAGE_PATH.stat().st_size > 100:
-            return
-        ALMAJED_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (42, 18, 10), (180, 83, 9)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(ALMAJED_IMAGE_PATH, (42, 18, 10), (180, 83, 9))
 
 
 def ensure_bbw_bh_image() -> None:
-    try:
-        if BBW_IMAGE_PATH.exists() and BBW_IMAGE_PATH.stat().st_size > 100:
-            return
-        BBW_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (29, 78, 216), (255, 255, 255)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(BBW_IMAGE_PATH, (29, 78, 216), (255, 255, 255))
 
 
 def ensure_miniso_bh_image() -> None:
-    try:
-        if MINISO_IMAGE_PATH.exists() and MINISO_IMAGE_PATH.stat().st_size > 100:
-            return
-        MINISO_IMAGE_PATH.write_bytes(_create_png_bytes(128, 128, (225, 29, 46), (255, 255, 255)))
-    except Exception:
-        pass
+    _ensure_store_placeholder_img(MINISO_IMAGE_PATH, (225, 29, 46), (255, 255, 255))
 
 
 def _sql(conn: Any, query: str) -> str:
@@ -261,10 +319,810 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
         return {}
 
 
+# ==============================================================================
+# TARGET WATCHER, TELEGRAM & EMAIL NOTIFICATION CONFIG
+# ==============================================================================
+MAX_TARGET_PRODUCTS_PER_USER = 10
+PRICE_CHECK_INTERVAL_SECONDS = int(os.environ.get("PRICE_CHECK_INTERVAL_SECONDS", "1800"))
+
+TARGET_BOT_TOKEN = os.environ.get("TARGET_WATCHER_BOT_TOKEN", "9154352391:AAGt4pVcDcsZlvbNdDrJV1ROyzq9ulq1q_M").strip()
+TARGET_BOT_USERNAME = (os.environ.get("TARGET_WATCHER_BOT_USERNAME", "").strip().lstrip("@") or "seeda_bot_bot")
+# Admin alerts only; never a fallback for customers' private alerts.
+DEFAULT_TELEGRAM_CHAT_ID = os.environ.get("TARGET_WATCHER_DEFAULT_CHAT_ID", "5462877980").strip()
+TG_WEBHOOK_SECRET = os.environ.get("TARGET_WATCHER_WEBHOOK_SECRET", "").strip()
+_BOT_USERNAME_CACHE: Optional[str] = TARGET_BOT_USERNAME or None
+_TG_POLL_OFFSET = 0
+_TG_LAST_POLL_WARNING = 0.0
+_TG_LAST_POLL_OK = 0.0
+_TG_CONNECTION_STATE = "waiting"
+_TG_BOT_VERIFIED_AT = 0.0
+_TG_POLL_LOCK = threading.Lock()
+_MONITOR_LOCK = threading.Lock()
+
+
+def get_telegram_bot_username() -> str:
+    global _BOT_USERNAME_CACHE
+    if _BOT_USERNAME_CACHE:
+        return _BOT_USERNAME_CACHE
+    if TARGET_BOT_TOKEN:
+        try:
+            resp = requests.get(f"https://api.telegram.org/bot{TARGET_BOT_TOKEN}/getMe", timeout=6)
+            if resp.ok:
+                _BOT_USERNAME_CACHE = str((resp.json().get("result") or {}).get("username") or "").strip().lstrip("@") or None
+        except Exception:
+            pass
+    return _BOT_USERNAME_CACHE or ""
+
+
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "").strip()
+SMTP_PASS = os.environ.get("SMTP_PASS", "").strip()
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "noreply@seeda.bh").strip()
+SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "1").strip() not in {"0", "false", "no"}
+
+_MONITOR_STOP_EVENT = threading.Event()
+_MONITOR_THREAD: Optional[threading.Thread] = None
+_TG_POLL_THREAD: Optional[threading.Thread] = None
+
+
+def _detect_store_name_from_url(raw_url: str) -> str:
+    host = (urlparse(raw_url).netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    host_map = {
+        "noon.com": "نون",
+        "namshi.com": "نمشي",
+        "microless.com": "ميكروليس",
+        "bahrain.microless.com": "ميكروليس البحرين",
+        "bahrain.alershadonline.com": "الإرشاد البحرين",
+        "bh.alnasser.net": "النصر البحرين",
+        "randbfashion.com": "آر أند بي",
+        "ramezshopping.com": "رامز",
+        "hypermax.com.bh": "هايبرماكس البحرين",
+        "gcc.luluhypermarket.com": "لولو هايبرماركت",
+        "ansargallery.bh": "أنصار جاليري البحرين",
+        "talabat.com": "طلبات",
+        "jarir.com": "مكتبة جرير",
+        "amazon.com": "أمازون",
+        "amazon.ae": "أمازون الإمارات",
+        "amazon.sa": "أمازون السعودية",
+        "shein.com": "شي إن",
+        "aliexpress.com": "علي إكسبريس",
+    }
+    if host in host_map:
+        return host_map[host]
+    for domain_k, label_v in host_map.items():
+        if host.endswith("." + domain_k):
+            return label_v
+    return host or "متجر إلكتروني"
+
+
+def _parse_price_number(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return round(f, 3) if 0.01 <= f <= 1_000_000 else None
+    s = str(val).strip()
+    arabic_map = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+    s = s.translate(arabic_map)
+    s = re.sub(r"[^\d.,]", "", s)
+    if not s:
+        return None
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts[-1]) in (2, 3):
+            s = "".join(parts[:-1]) + "." + parts[-1]
+        else:
+            s = "".join(parts)
+    try:
+        f = float(s)
+        return round(f, 3) if 0.01 <= f <= 1_000_000 else None
+    except Exception:
+        return None
+
+
+def _normalize_extracted_image_url(raw_img: Any, base_url: str) -> Optional[str]:
+    if isinstance(raw_img, (list, tuple)):
+        return next((u for x in raw_img if (u := _normalize_extracted_image_url(x, base_url))), None)
+    if isinstance(raw_img, dict):
+        return next((u for k in ("url", "contentUrl", "src", "@id") if (u := _normalize_extracted_image_url(raw_img.get(k), base_url))), None)
+    if not raw_img or not isinstance(raw_img, str) or not raw_img.strip():
+        return None
+    try:
+        full = urljoin(base_url, html.unescape(raw_img).strip())
+        p = urlparse(full)
+        if p.scheme in {"http", "https"} and p.hostname and not p.username and not p.password:
+            return full
+    except ValueError:
+        pass
+    return None
+
+
+def _extract_from_json_ld(html_text: str, base_url: str = "") -> tuple[Optional[str], Optional[float], Optional[str], Optional[str]]:
+    products, others = [], []
+    def scan_obj(obj: Any) -> None:
+        if isinstance(obj, list):
+            for item in obj:
+                scan_obj(item)
+        elif isinstance(obj, dict):
+            types = obj.get("@type") or []
+            if isinstance(types, str):
+                types = [types]
+            (products if any(str(t).lower().rsplit("/", 1)[-1] == "product" for t in types) else others).append(obj)
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    scan_obj(v)
+    for m in re.finditer(r"<script\b[^>]*\btype\s*=\s*['\"]application/ld\+json['\"][^>]*>(.*?)</script>", html_text, re.S | re.I):
+        try:
+            try:
+                parsed = json.loads(m.group(1).strip())
+            except ValueError:
+                parsed = json.loads(html.unescape(m.group(1)).strip())
+            scan_obj(parsed)
+        except (ValueError, RecursionError, TypeError):
+            continue
+    def fields(obj):
+        name = obj.get("name")
+        title = html.unescape(name.strip())[:180] if isinstance(name, str) and name.strip() else None
+        image = _normalize_extracted_image_url(obj.get("image"), base_url)
+        offers = obj.get("offers") or []
+        if isinstance(offers, dict):
+            offers = [offers]
+        if not isinstance(offers, list):
+            offers = []
+        for off in offers:
+            if isinstance(off, dict):
+                price = _parse_price_number(off.get("price") or off.get("lowPrice") or off.get("highPrice"))
+                if price is not None:
+                    currency = str(off.get("priceCurrency") or "").strip().upper() or None
+                    return title, price, currency, image
+        return title, None, None, image
+    candidates = [fields(x) for x in products or [o for o in others if o.get("offers")]]
+    if not candidates:
+        return None, None, None, None
+    return next((x for x in candidates if x[1] is not None), candidates[0])
+
+
+class _ProductMetaParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.text = {"h1": [], "title": []}
+        self.active = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            for k in ("property", "name", "itemprop"):
+                if a.get(k) and a.get("content"):
+                    self.meta.setdefault(a[k].lower(), a["content"])
+        elif tag == "link" and a.get("rel", "").lower() == "image_src":
+            self.meta.setdefault("image_src", a.get("href"))
+        elif tag in self.text and not self.text[tag]:
+            self.active = tag
+
+    def handle_endtag(self, tag):
+        if tag == self.active:
+            self.active = None
+
+    def handle_data(self, data):
+        if self.active:
+            self.text[self.active].append(data)
+
+
+def _extract_meta_title_price_image(html_text: str, base_url: str = "") -> tuple[Optional[str], Optional[float], Optional[str], Optional[str]]:
+    parser = _ProductMetaParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    meta = parser.meta
+    title = next((re.sub(r"\s+", " ", t).strip()[:180] for t in [meta.get(k) for k in ("og:title", "twitter:title", "title")] + [" ".join(parser.text[k]) for k in ("h1", "title")] if t and len(t.strip()) >= 2), None)
+    image = next((v for k in ("og:image:secure_url", "og:image", "twitter:image", "twitter:image:src", "image", "image_src") if (v := _normalize_extracted_image_url(meta.get(k), base_url))), None)
+    price = next((v for k in ("product:price:amount", "price", "twitter:data1") if (v := _parse_price_number(meta.get(k))) is not None), None)
+    curr = str(meta.get("product:price:currency") or meta.get("pricecurrency") or "").strip().upper() or None
+    return title, price, curr, image
+
+
+def _extract_dom_price_fallback(html_text: str) -> tuple[Optional[float], Optional[str]]:
+    clean_html = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html_text, flags=re.DOTALL | re.IGNORECASE)
+    patterns = [
+        r'(?:BHD|د\.ب|BD)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)',
+        r'([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:BHD|د\.ب|BD)',
+        r'(?:SAR|ر\.س)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)',
+        r'([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:SAR|ر\.س)',
+        r'(?:AED|د\.إ)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)',
+        r'([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:AED|د\.إ)',
+        r'(?:USD|\$)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)',
+    ]
+    for pat in patterns:
+        m = re.search(pat, clean_html, re.IGNORECASE)
+        if m:
+            p = _parse_price_number(m.group(1))
+            if p is not None:
+                upper_pat = pat.upper()
+                if "BHD" in upper_pat or "د.ب" in pat:
+                    curr = "BHD"
+                elif "SAR" in upper_pat or "ر.س" in pat:
+                    curr = "SAR"
+                elif "AED" in upper_pat or "د.إ" in pat:
+                    curr = "AED"
+                else:
+                    curr = "USD"
+                return p, curr
+    return None, None
+
+
+def _public_product_addresses(url: str) -> list[str]:
+    # Only public web endpoints; reject credentials, internal addresses and non-web ports.
+    try:
+        p = urlparse(url)
+        if p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password or p.port not in (None, 80, 443) or len(url) > 4096 or any(c in url for c in ("\r", "\n", "\\")):
+            return []
+        addresses = list(dict.fromkeys(a[4][0] for a in socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80), type=socket.SOCK_STREAM)))
+        return addresses if addresses and all(ipaddress.ip_address(a).is_global for a in addresses) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _validate_public_product_url(url: str) -> bool:
+    return bool(_public_product_addresses(url))
+
+
+def _fetch_product_html(target: str, headers: dict[str, str]) -> tuple[str, str]:
+    # Pin the vetted IP for each hop to prevent DNS rebinding. Keep TLS hostname verification.
+    import urllib3
+    for _ in range(6):
+        addresses = _public_product_addresses(target)
+        if not addresses:
+            raise ValueError("رابط غير مسموح أو عنوان شبكة غير عام")
+        p = urlparse(target)
+        host = p.hostname.encode("idna").decode("ascii")
+        port = p.port or (443 if p.scheme == "https" else 80)
+        ip = next((a for a in addresses if ":" not in a), addresses[0])
+        status, response_headers, content = None, {}, b""
+        # Browser impersonation is optional; preserve the original curl_cffi support.
+        # Skip it for literal IP/IPv6 hosts to avoid ambiguous CURLOPT_RESOLVE syntax.
+        if ":" not in host and ":" not in ip:
+            try:
+                from curl_cffi import requests as c_req, CurlOpt
+                with c_req.Session(trust_env=False, curl_options={CurlOpt.RESOLVE: [f"{host}:{port}:{ip}".encode()], CurlOpt.PROXY: b""}) as cs:
+                    with cs.get(target, headers=headers, impersonate="chrome124", timeout=18, allow_redirects=False, stream=True) as cr:
+                        status, response_headers = cr.status_code, dict(cr.headers)
+                        if status == 200:
+                            data = bytearray()
+                            for chunk in cr.iter_content(65536):
+                                data.extend(chunk)
+                                if len(data) > 5_000_000:
+                                    raise ValueError("حجم الصفحة أكبر من الحد المسموح")
+                            content = bytes(data)
+                        elif status not in (301, 302, 303, 307, 308):
+                            status = None
+            except ValueError:
+                raise
+            except Exception:
+                status = None
+        if status is None:
+            # Direct connection to the vetted IP; original Host and SNI are preserved.
+            host_header = f"[{host}]" if ":" in host else host
+            if p.port and p.port != (443 if p.scheme == "https" else 80):
+                host_header += f":{p.port}"
+            kwargs = {"timeout": urllib3.Timeout(connect=6, read=12), "retries": False}
+            pool = (urllib3.HTTPSConnectionPool(ip, port, server_hostname=host, assert_hostname=host, cert_reqs="CERT_REQUIRED", ca_certs=requests.certs.where(), **kwargs) if p.scheme == "https" else urllib3.HTTPConnectionPool(ip, port, **kwargs))
+            try:
+                resource = p.path or "/"
+                if p.query:
+                    resource += "?" + p.query
+                resp = pool.urlopen("GET", resource, headers={**headers, "Host": host_header}, redirect=False, preload_content=False)
+                try:
+                    status, response_headers = resp.status, dict(resp.headers)
+                    if status == 200:
+                        data = bytearray()
+                        for chunk in resp.stream(65536, decode_content=True):
+                            data.extend(chunk)
+                            if len(data) > 5_000_000:
+                                raise ValueError("حجم الصفحة أكبر من الحد المسموح")
+                        content = bytes(data)
+                finally:
+                    resp.close()
+            finally:
+                pool.close()
+        hdr = {str(k).lower(): str(v) for k, v in response_headers.items()}
+        if status in (301, 302, 303, 307, 308) and hdr.get("location"):
+            target = urljoin(target, hdr["location"])
+            continue
+        if status != 200:
+            raise ValueError("تعذر تحميل الصفحة")
+        charset = re.search(r"charset=([\w-]+)", hdr.get("content-type", ""), re.I)
+        try:
+            return content.decode(charset.group(1) if charset else "utf-8", errors="replace"), target
+        except LookupError:
+            return content.decode("utf-8", errors="replace"), target
+    raise ValueError("عدد كبير من التحويلات")
+
+
+def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
+    target = (raw_url or "").strip()
+    if target.startswith("//"):
+        target = "https:" + target
+    try:
+        parsed = urlparse(target)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError()
+    except ValueError:
+        return {"ok": False, "error": "رابط غير صالح — يجب أن يبدأ بـ http:// أو https://"}
+    store_name = _detect_store_name_from_url(target)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "ar-BH,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    try:
+        html_text, final_url = _fetch_product_html(target, headers)
+    except (requests.RequestException, urllib3.exceptions.HTTPError, ValueError, OSError):
+        return {"ok": False, "store_name": store_name, "error": "تعذّر الوصول للصفحة أو الرابط غير مسموح"}
+    if not html_text:
+        return {"ok": False, "store_name": store_name, "error": "الصفحة فارغة أو محجوبة مؤقتاً"}
+    ld_title, ld_price, ld_curr, ld_image = _extract_from_json_ld(html_text, final_url)
+    meta_title, meta_price, meta_curr, meta_image = _extract_meta_title_price_image(html_text, final_url)
+    dom_price, dom_curr = _extract_dom_price_fallback(html_text)
+    title = ld_title or meta_title or (parsed.path.strip("/").split("/")[-1].replace("-", " ")[:120] or store_name)
+    price = ld_price if ld_price is not None else (meta_price if meta_price is not None else dom_price)
+    curr = (ld_curr or meta_curr if ld_price is not None else meta_curr if meta_price is not None else dom_curr)
+    currency = curr or ("BHD" if ".bh" in (parsed.hostname or "").lower() or "bahrain" in target.lower() else "USD")
+    result = {"ok": price is not None, "store_name": store_name, "product_title": title, "title_extracted": bool(ld_title or meta_title), "image_url": ld_image or meta_image or "", "currency": currency}
+    if price is None:
+        result["error"] = "تعذّر استخراج السعر تلقائياً من صفحة المتجر"
+    else:
+        result["price"] = round(float(price), 3)
+    return result
+
+
+def send_target_telegram_alert(chat_id: str, message_html: str) -> bool:
+    target_chat = (chat_id or "").strip()
+    if not TARGET_BOT_TOKEN or not target_chat:
+        return False
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TARGET_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": target_chat,
+                "text": message_html,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": False,
+            },
+            timeout=10,
+        )
+        return bool(resp.ok)
+    except Exception:
+        return False
+
+
+def notify_admin_new_used_listing(listing_id: int, listing_data: dict[str, Any]) -> bool:
+    if not DEFAULT_TELEGRAM_CHAT_ID:
+        return False
+    msg_html = (
+        f"🆕 <b>إعلان مستعمل جديد بانتظار المراجعة (#{listing_id})</b>\n"
+        f"• <b>العنوان:</b> {html.escape(str(listing_data.get('title') or ''))}\n"
+        f"• <b>السعر:</b> {html.escape(str(listing_data.get('price') or ''))} BHD\n"
+        f"• <b>القسم / المنطقة:</b> {html.escape(str(listing_data.get('category') or ''))} — {html.escape(str(listing_data.get('area') or ''))}\n"
+        f"• <b>البائع:</b> {html.escape(str(listing_data.get('seller_name') or 'مستخدم'))}"
+    )
+    return send_target_telegram_alert(DEFAULT_TELEGRAM_CHAT_ID, msg_html)
+
+
+def notify_channel_approved_used_listing(listing_id: int, listing_data: dict[str, Any]) -> bool:
+    if not DEFAULT_TELEGRAM_CHAT_ID:
+        return False
+    msg_html = (
+        f"♻️ <b>إعلان مستعمل معتمد في البحرين (#{listing_id})</b>\n"
+        f"• <b>المنتج:</b> {html.escape(str(listing_data.get('title') or ''))}\n"
+        f"• <b>السعر:</b> {html.escape(str(listing_data.get('price') or ''))} BHD\n"
+        f"• <b>المنطقة:</b> {html.escape(str(listing_data.get('area') or ''))}"
+    )
+    return send_target_telegram_alert(DEFAULT_TELEGRAM_CHAT_ID, msg_html)
+
+
+def send_favorite_email_alert(
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str,
+    fallback_tg_chat_id: Optional[str] = None,
+) -> bool:
+    email_addr = (to_email or "").strip()
+    if email_addr and "@" in email_addr and SMTP_HOST and SMTP_USER and SMTP_PASS:
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["Subject"] = subject
+            msg["From"] = SMTP_FROM
+            msg["To"] = email_addr
+            msg.attach(MIMEText(body_text, "plain", "utf-8"))
+            msg.attach(MIMEText(body_html, "html", "utf-8"))
+
+            if SMTP_PORT == 465:
+                with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=12) as server:
+                    server.login(SMTP_USER, SMTP_PASS)
+                    server.sendmail(SMTP_FROM, [email_addr], msg.as_string())
+            else:
+                with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=12) as server:
+                    if SMTP_USE_TLS:
+                        server.starttls()
+                    server.login(SMTP_USER, SMTP_PASS)
+                    server.sendmail(SMTP_FROM, [email_addr], msg.as_string())
+            return True
+        except Exception:
+            pass
+
+    if fallback_tg_chat_id:
+        return send_target_telegram_alert(
+            fallback_tg_chat_id,
+            f"📧 <b>تنبيه المفضلة (إيميل):</b>\n{html.escape(body_text)}",
+        )
+    return False
+
+
+def _should_notify_price_change(
+    old_price: Optional[float],
+    new_price: float,
+    last_notified_price: Optional[float],
+    notify_on: str,
+) -> bool:
+    if old_price is None or new_price <= 0:
+        return False
+    if abs(new_price - old_price) < 0.001:
+        return False
+    mode = (notify_on or "any_change").strip().lower()
+    if mode == "drop_only":
+        return new_price < old_price
+    return True
+
+
+def _get_linked_telegram_for_user(conn: Any, user_id: int) -> dict[str, Any]:
+    cur = conn.cursor()
+    cur.execute(_sql(conn, "SELECT * FROM user_telegram_links WHERE user_id = ?"), (int(user_id),))
+    return _row_to_dict(cur.fetchone())
+
+
+def _save_telegram_link(conn, uid, chat_id, username="", first_name=""):
+    cur = conn.cursor()
+    cur.execute(_sql(conn, """INSERT INTO user_telegram_links
+        (user_id, telegram_chat_id, telegram_username, telegram_first_name, linked_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
+        telegram_chat_id=excluded.telegram_chat_id, telegram_username=excluded.telegram_username,
+        telegram_first_name=excluded.telegram_first_name, linked_at=excluded.linked_at"""),
+        (uid, chat_id, username, first_name, time.time()))
+    cur.execute(_sql(conn, "UPDATE watched_targets SET telegram_chat_id = ? WHERE user_id = ?"), (chat_id, uid))
+    cur.execute(_sql(conn, "DELETE FROM telegram_link_challenges WHERE user_id = ?"), (uid,))
+
+
+def _process_telegram_update(upd: dict[str, Any]) -> int:
+    msg = upd.get("message") or {}
+    chat, sender = msg.get("chat") or {}, msg.get("from") or {}
+    chat_id = str(chat.get("id") or "")
+    if chat.get("type") != "private" or not chat_id:
+        return 0
+    text = str(msg.get("text") or "").strip()
+    m = re.fullmatch(r"/(?:start|link)(?:@\w+)?\s+link_([A-Za-z0-9_-]{20,48})", text, re.I)
+    if m:
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            cur.execute(_sql(conn, "SELECT user_id FROM telegram_link_challenges WHERE kind = 'deep' AND token = ? AND expires_at > ?"), (m.group(1), time.time()))
+            row = _row_to_dict(cur.fetchone())
+            if not row:
+                send_target_telegram_alert(chat_id, "انتهت صلاحية الرابط. افتح موقع صيدة واطلب رابطاً جديداً.")
+                return 0
+            uid = int(row["user_id"])
+            cur.execute(_sql(conn, "DELETE FROM telegram_link_challenges WHERE user_id = ? AND kind = 'deep' AND token = ? AND expires_at > ?"), (uid, m.group(1), time.time()))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return 0
+            _save_telegram_link(conn, uid, chat_id, str(sender.get("username") or ""), str(sender.get("first_name") or ""))
+            conn.commit()
+        finally:
+            conn.close()
+        send_target_telegram_alert(chat_id, "✅ <b>تم ربط حسابك في صيدة البحرين بنجاح!</b>\nستصلك تنبيهات الأسعار هنا مباشرة 🎯")
+        return 1
+    if text.lower().startswith("/start"):
+        send_target_telegram_alert(chat_id, "👋 أهلاً بك في بوت <b>صيدة البحرين</b>!\nلربط حسابك، افتح صفحة الاستهداف في الموقع واضغط زر ربط تيليجرام. إذا لم يتم الربط، انسخ أمر الربط الموجود في الموقع وأرسله هنا.")
+    return 0
+
+
+def sync_telegram_bot_links() -> int:
+    global _TG_POLL_OFFSET, _TG_LAST_POLL_WARNING, _TG_LAST_POLL_OK, _TG_CONNECTION_STATE, _TG_BOT_VERIFIED_AT
+    if not TARGET_BOT_TOKEN:
+        _TG_CONNECTION_STATE = "missing_token"
+        return 0
+    if TG_WEBHOOK_SECRET or not _TG_POLL_LOCK.acquire(blocking=False):
+        return 0
+    count = 0
+    try:
+        now = time.monotonic()
+        if not _TG_BOT_VERIFIED_AT or now - _TG_BOT_VERIFIED_AT > 300:
+            me = requests.get(f"https://api.telegram.org/bot{TARGET_BOT_TOKEN}/getMe", timeout=6)
+            if not me.ok:
+                _TG_CONNECTION_STATE = "invalid_token" if me.status_code in (401, 404) else "network_error"
+                raise RuntimeError("bot identity check failed")
+            actual = str((me.json().get("result") or {}).get("username") or "")
+            if actual.lower() != get_telegram_bot_username().lower():
+                _TG_CONNECTION_STATE = "wrong_bot"
+                raise RuntimeError("bot username mismatch")
+            _TG_BOT_VERIFIED_AT = now
+        params = {"timeout": 1, "allowed_updates": json.dumps(["message"]), "offset": _TG_POLL_OFFSET}
+        resp = requests.get(f"https://api.telegram.org/bot{TARGET_BOT_TOKEN}/getUpdates", params=params, timeout=6)
+        if resp.ok:
+            _TG_CONNECTION_STATE = "ok"
+            _TG_LAST_POLL_OK = time.time()
+            for upd in resp.json().get("result") or []:
+                count += _process_telegram_update(upd)
+                _TG_POLL_OFFSET = max(_TG_POLL_OFFSET, int(upd.get("update_id") or 0) + 1)
+        else:
+            if resp.status_code == 409:
+                try:
+                    desc = str(resp.json().get("description") or "").lower()
+                except Exception:
+                    desc = ""
+                _TG_CONNECTION_STATE = "webhook_conflict" if "webhook" in desc else "poll_conflict"
+            elif resp.status_code in (401, 404):
+                _TG_CONNECTION_STATE = "invalid_token"
+                _TG_BOT_VERIFIED_AT = 0.0
+            else:
+                _TG_CONNECTION_STATE = "network_error"
+            raise RuntimeError("poll request failed")
+    except Exception as exc:
+        if not isinstance(exc, RuntimeError):
+            _TG_CONNECTION_STATE = "processing_error" if _TG_CONNECTION_STATE == "ok" else "network_error"
+        if time.monotonic() - _TG_LAST_POLL_WARNING > 60 or not _TG_LAST_POLL_WARNING:
+            _TG_LAST_POLL_WARNING = time.monotonic()
+            logging.getLogger("seeda.telegram").warning("Telegram status: %s (%s)", _TG_CONNECTION_STATE, type(exc).__name__)
+    finally:
+        _TG_POLL_LOCK.release()
+    return count
+
+
+def _telegram_challenge(conn, uid, kind, token, chat_id, ttl):
+    now = time.time()
+    cur = conn.cursor()
+    cur.execute(_sql(conn, """INSERT INTO telegram_link_challenges
+        (user_id, kind, token, chat_id, created_at, expires_at, attempts)
+        VALUES (?, ?, ?, ?, ?, ?, 0) ON CONFLICT(user_id, kind) DO UPDATE SET
+        token=excluded.token, chat_id=excluded.chat_id, created_at=excluded.created_at,
+        expires_at=excluded.expires_at, attempts=0"""), (uid, kind, token, chat_id, now, now + ttl))
+
+
+def _manual_code_hash(uid, chat_id, code):
+    return hmac.new(TARGET_BOT_TOKEN.encode(), f"{uid}:{chat_id}:{code}".encode(), hashlib.sha256).hexdigest()
+
+
+def run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]:
+    if not _MONITOR_LOCK.acquire(blocking=False):
+        return {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0, "busy": 1}
+    try:
+        return _run_price_monitoring_cycle(user_id)
+    finally:
+        _MONITOR_LOCK.release()
+
+
+def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]:
+    ensure_db_ready()
+    sync_telegram_bot_links()
+    conn = get_db()
+    cur = conn.cursor()
+    now = time.time()
+    stats = {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0}
+
+    try:
+        cur.execute(_sql(conn, "SELECT * FROM watched_targets WHERE COALESCE(is_active, 1) = 1" + (" AND user_id = ?" if user_id is not None else "") + " ORDER BY COALESCE(last_checked_at, 0) ASC LIMIT 120"), (user_id,) if user_id is not None else ())
+        targets = [_row_to_dict(r) for r in cur.fetchall()]
+    except Exception:
+        targets = []
+
+    for t in targets:
+        stats["targets_checked"] += 1
+        t_id = int(t["id"])
+        u_id = int(t["user_id"])
+        url_str = str(t.get("product_url") or "")
+        prev_price = float(t["current_price"]) if t.get("current_price") is not None else None
+        last_notified = float(t["last_notified_price"]) if t.get("last_notified_price") is not None else None
+        notify_on = str(t.get("notify_on") or "any_change")
+        linked_tg = _get_linked_telegram_for_user(conn, u_id)
+        chat_id = str(linked_tg.get("telegram_chat_id") or "")
+
+        res = scrape_product_from_url(url_str)
+        if not res.get("ok") or res.get("price") is None:
+            try:
+                cur.execute(
+                    _sql(conn, "UPDATE watched_targets SET last_status = 'error', last_error = ?, last_checked_at = ?, image_url = COALESCE(NULLIF(?, ''), image_url), product_title = COALESCE(NULLIF(product_title, ''), NULLIF(?, '')) WHERE id = ?"),
+                    (str(res.get("error") or "تعذّر القراءة")[:240], now, str(res.get("image_url") or ""), str(res.get("product_title") or ""), t_id),
+                )
+                conn.commit()
+            except Exception:
+                pass
+            continue
+
+        new_price = float(res["price"])
+        curr_code = str(res.get("currency") or t.get("currency") or "BHD")
+        store_lbl = str(res.get("store_name") or t.get("store_name") or "متجر")
+        prod_title = str(t.get("product_title") or res.get("product_title") or url_str)
+        prod_image = str(res.get("image_url") or t.get("image_url") or "")
+
+        try:
+            cur.execute(
+                _sql(
+                    conn,
+                    """
+                    INSERT INTO watched_price_logs (target_id, user_id, source_kind, ref_key, price, currency, checked_at)
+                    VALUES (?, ?, 'target', ?, ?, ?, ?)
+                    """,
+                ),
+                (t_id, u_id, str(t_id), new_price, curr_code, now),
+            )
+        except Exception:
+            pass
+
+        new_notified_price = last_notified
+        if (not t.get("currency") or str(t["currency"]).upper() == curr_code.upper()) and _should_notify_price_change(prev_price, new_price, last_notified, notify_on):
+            assert prev_price is not None
+            diff_val = round(new_price - prev_price, 3)
+            pct_val = round((abs(diff_val) / prev_price) * 100, 1) if prev_price > 0 else 0.0
+            direction_txt = "📉 نزل السعر!" if new_price < prev_price else "📈 تغيّر السعر!"
+            msg_html = (
+                f"🎯 <b>{direction_txt} — قسم الاستهداف</b>\n"
+                f"• <b>المنتج:</b> {html.escape(prod_title)}\n"
+                f"• <b>المتجر:</b> {html.escape(store_lbl)}\n"
+                f"• <b>السعر السابق:</b> {prev_price:.3f} {html.escape(curr_code)}\n"
+                f"• <b>السعر الجديد:</b> <b>{new_price:.3f} {html.escape(curr_code)}</b> ({diff_val:+.3f} / {pct_val}%)\n"
+                f"🔗 <a href=\"{html.escape(url_str)}\">افتح رابط المنتج</a>"
+            )
+            if send_target_telegram_alert(chat_id, msg_html):
+                new_notified_price = new_price
+                stats["target_alerts"] += 1
+
+        try:
+            cur.execute(
+                _sql(
+                    conn,
+                    """
+                    UPDATE watched_targets
+                    SET store_name = ?, product_title = ?, image_url = ?, currency = ?,
+                        current_price = ?, last_notified_price = ?, telegram_chat_id = ?,
+                        last_status = 'ok', last_error = NULL,
+                        last_checked_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                ),
+                (store_lbl, prod_title, prod_image, curr_code, new_price, new_notified_price, chat_id, now, now, t_id),
+            )
+            conn.commit()
+        except Exception:
+            pass
+
+    try:
+        cur.execute(
+            _sql(
+                conn,
+                """
+                SELECT s.id, s.user_id, s.deal_key, s.title, s.price AS saved_price_str,
+                       s.url, s.target_price, s.last_notified_price, s.notify_on,
+                       p.current_price AS live_price, p.store AS live_store, p.product_url AS live_url
+                FROM saved_deals s
+                LEFT JOIN products p ON p.sku = s.deal_key
+                """ + (" WHERE s.user_id = ?" if user_id is not None else "") + " ORDER BY s.id LIMIT 200",
+            ), (user_id,) if user_id is not None else ()
+        )
+        fav_rows = [_row_to_dict(r) for r in cur.fetchall()]
+    except Exception:
+        fav_rows = []
+
+    for fav in fav_rows:
+        stats["favorites_checked"] += 1
+        fav_id = int(fav["id"])
+        u_id = int(fav["user_id"])
+        deal_key = str(fav.get("deal_key") or "")
+        title_s = str(fav.get("title") or deal_key)
+        prod_url = str(fav.get("live_url") or fav.get("url") or "")
+        notify_on = str(fav.get("notify_on") or "any_change")
+        last_notified = float(fav["last_notified_price"]) if fav.get("last_notified_price") is not None else None
+
+        current_p: Optional[float] = None
+        if fav.get("live_price") is not None:
+            current_p = float(fav["live_price"])
+        elif prod_url.startswith("http"):
+            sc = scrape_product_from_url(prod_url)
+            if sc.get("ok") and sc.get("price") is not None:
+                current_p = float(sc["price"])
+
+        if current_p is None:
+            continue
+
+        prev_p = _parse_price_number(fav.get("saved_price_str"))
+        if _should_notify_price_change(prev_p, current_p, last_notified, notify_on):
+            assert prev_p is not None
+            user_email = ""
+            try:
+                cur.execute(_sql(conn, "SELECT email FROM users WHERE id = ?"), (u_id,))
+                u_row = _row_to_dict(cur.fetchone())
+                user_email = str(u_row.get("email") or "").strip()
+            except Exception:
+                user_email = ""
+
+            diff_val = round(current_p - prev_p, 3)
+            subject = f"تغير سعر منتج في المفضلة: {title_s[:60]}"
+            body_text = (
+                f"تغير سعر المنتج المحفوظ في مفضلتك:\n"
+                f"المنتج: {title_s}\n"
+                f"السعر السابق: {prev_p:.3f} BHD\n"
+                f"السعر الحالي: {current_p:.3f} BHD ({diff_val:+.3f} BHD)\n"
+                f"الرابط: {prod_url}"
+            )
+            body_html = (
+                f"<div dir='rtl' style='font-family:Cairo,sans-serif;'>"
+                f"<h3>⭐ تنبيه تغير سعر منتج في المفضلة</h3>"
+                f"<p><b>المنتج:</b> {html.escape(title_s)}</p>"
+                f"<p><b>السعر السابق:</b> {prev_p:.3f} BHD</p>"
+                f"<p><b>السعر الحالي:</b> <strong style='color:#CE1126;'>{current_p:.3f} BHD</strong> ({diff_val:+.3f} BHD)</p>"
+                f"<p><a href='{html.escape(prod_url)}'>فتح المنتج في المتجر</a></p>"
+                f"</div>"
+            )
+            if send_favorite_email_alert(user_email, subject, body_text, body_html, str(_get_linked_telegram_for_user(conn, u_id).get("telegram_chat_id") or "")):
+                stats["favorite_alerts"] += 1
+                try:
+                    cur.execute(
+                        _sql(conn, "UPDATE saved_deals SET price = ?, last_notified_price = ? WHERE id = ?"),
+                        (f"{current_p:.3f} BHD", current_p, fav_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+
+    conn.close()
+    return stats
+
+
+def _background_monitor_loop() -> None:
+    while not _MONITOR_STOP_EVENT.is_set():
+        try:
+            run_price_monitoring_cycle()
+        except Exception:
+            pass
+        _MONITOR_STOP_EVENT.wait(max(60, PRICE_CHECK_INTERVAL_SECONDS))
+
+
+def _telegram_poll_loop() -> None:
+    while not _MONITOR_STOP_EVENT.is_set():
+        sync_telegram_bot_links()
+        _MONITOR_STOP_EVENT.wait(5)
+
+
+def start_background_monitor() -> None:
+    global _MONITOR_THREAD, _TG_POLL_THREAD
+    if _MONITOR_THREAD and _MONITOR_THREAD.is_alive():
+        return
+    _MONITOR_STOP_EVENT.clear()
+    _MONITOR_THREAD = threading.Thread(target=_background_monitor_loop, name="seeda-price-monitor", daemon=True)
+    _MONITOR_THREAD.start()
+    if TARGET_BOT_TOKEN and not TG_WEBHOOK_SECRET and not (_TG_POLL_THREAD and _TG_POLL_THREAD.is_alive()):
+        _TG_POLL_THREAD = threading.Thread(target=_telegram_poll_loop, name="seeda-telegram-poll", daemon=True)
+        _TG_POLL_THREAD.start()
+
+
+def stop_background_monitor() -> None:
+    _MONITOR_STOP_EVENT.set()
+
+
 def ensure_db_ready():
     conn = get_db()
     cur = conn.cursor()
-    if getattr(conn, "kind", "") == "pg" or is_pg():
+    pg_mode = getattr(conn, "kind", "") == "pg" or is_pg()
+    if pg_mode:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS products (
                 sku TEXT PRIMARY KEY,
@@ -303,8 +1161,35 @@ def ensure_db_ready():
                 title TEXT,
                 price TEXT,
                 url TEXT,
+                target_price DOUBLE PRECISION,
                 created_at DOUBLE PRECISION NOT NULL,
                 UNIQUE(user_id, deal_key)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS used_listings (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                seller_name TEXT,
+                seller_email TEXT,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT NOT NULL,
+                condition TEXT NOT NULL DEFAULT 'good',
+                area TEXT NOT NULL,
+                price DOUBLE PRECISION NOT NULL,
+                negotiable INTEGER DEFAULT 1,
+                has_box INTEGER DEFAULT 0,
+                has_warranty INTEGER DEFAULT 0,
+                whatsapp TEXT,
+                telegram TEXT,
+                images_json TEXT DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'pending',
+                is_sold INTEGER DEFAULT 0,
+                admin_note TEXT,
+                views_count INTEGER DEFAULT 0,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
             )
         """)
     else:
@@ -347,10 +1232,198 @@ def ensure_db_ready():
                 title TEXT,
                 price TEXT,
                 url TEXT,
+                target_price REAL,
                 created_at REAL NOT NULL,
                 UNIQUE(user_id, deal_key)
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS used_listings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                seller_name TEXT,
+                seller_email TEXT,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                category TEXT NOT NULL,
+                condition TEXT NOT NULL DEFAULT 'good',
+                area TEXT NOT NULL,
+                price REAL NOT NULL,
+                negotiable INTEGER DEFAULT 1,
+                has_box INTEGER DEFAULT 0,
+                has_warranty INTEGER DEFAULT 0,
+                whatsapp TEXT,
+                telegram TEXT,
+                images_json TEXT DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'pending',
+                is_sold INTEGER DEFAULT 0,
+                admin_note TEXT,
+                views_count INTEGER DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+        """)
+
+    # Add target_price column safely if saved_deals existed before
+    try:
+        if pg_mode:
+            cur.execute("ALTER TABLE saved_deals ADD COLUMN IF NOT EXISTS target_price DOUBLE PRECISION")
+        else:
+            cur.execute("ALTER TABLE saved_deals ADD COLUMN target_price REAL")
+    except Exception:
+        pass
+
+    # Performance indexes
+    index_statements = [
+        "CREATE INDEX IF NOT EXISTS idx_products_store ON products(store)",
+        "CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)",
+        "CREATE INDEX IF NOT EXISTS idx_products_in_stock ON products(in_stock)",
+        "CREATE INDEX IF NOT EXISTS idx_products_real_deal ON products(is_real_deal)",
+        "CREATE INDEX IF NOT EXISTS idx_products_discount ON products(discount_pct DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_products_price ON products(current_price)",
+        "CREATE INDEX IF NOT EXISTS idx_products_change_at ON products(last_price_change_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_products_updated_at ON products(updated_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_price_history_sku_time ON price_history(sku, recorded_at ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_saved_deals_user ON saved_deals(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_used_listings_status_time ON used_listings(status, is_sold, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_used_listings_user ON used_listings(user_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_used_listings_cat_area ON used_listings(category, area)",
+    ]
+    for stmt in index_statements:
+        try:
+            cur.execute(stmt)
+        except Exception:
+            pass
+
+    if pg_mode:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_telegram_links (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER UNIQUE NOT NULL,
+                telegram_chat_id TEXT NOT NULL,
+                telegram_username TEXT,
+                telegram_first_name TEXT,
+                linked_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_link_challenges (
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                token TEXT NOT NULL UNIQUE,
+                chat_id TEXT,
+                created_at DOUBLE PRECISION NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                PRIMARY KEY(user_id, kind)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS watched_targets (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                user_email TEXT,
+                telegram_chat_id TEXT,
+                product_url TEXT NOT NULL,
+                store_name TEXT,
+                product_title TEXT,
+                image_url TEXT,
+                currency TEXT DEFAULT 'BHD',
+                current_price DOUBLE PRECISION,
+                last_notified_price DOUBLE PRECISION,
+                notify_on TEXT DEFAULT 'any_change',
+                is_active INTEGER DEFAULT 1,
+                last_status TEXT DEFAULT 'pending',
+                last_error TEXT,
+                last_checked_at DOUBLE PRECISION,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                UNIQUE(user_id, product_url)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS watched_price_logs (
+                id SERIAL PRIMARY KEY,
+                target_id INTEGER,
+                user_id INTEGER NOT NULL,
+                source_kind TEXT NOT NULL DEFAULT 'target',
+                ref_key TEXT NOT NULL,
+                price DOUBLE PRECISION NOT NULL,
+                currency TEXT DEFAULT 'BHD',
+                checked_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+    else:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_telegram_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER UNIQUE NOT NULL,
+                telegram_chat_id TEXT NOT NULL,
+                telegram_username TEXT,
+                telegram_first_name TEXT,
+                linked_at REAL NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_link_challenges (
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                token TEXT NOT NULL UNIQUE,
+                chat_id TEXT,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                PRIMARY KEY(user_id, kind)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS watched_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_email TEXT,
+                telegram_chat_id TEXT,
+                product_url TEXT NOT NULL,
+                store_name TEXT,
+                product_title TEXT,
+                image_url TEXT,
+                currency TEXT DEFAULT 'BHD',
+                current_price REAL,
+                last_notified_price REAL,
+                notify_on TEXT DEFAULT 'any_change',
+                is_active INTEGER DEFAULT 1,
+                last_status TEXT DEFAULT 'pending',
+                last_error TEXT,
+                last_checked_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(user_id, product_url)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS watched_price_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_id INTEGER,
+                user_id INTEGER NOT NULL,
+                source_kind TEXT NOT NULL DEFAULT 'target',
+                ref_key TEXT NOT NULL,
+                price REAL NOT NULL,
+                currency TEXT DEFAULT 'BHD',
+                checked_at REAL NOT NULL
+            )
+        """)
+
+    for alter_stmt in (
+        "ALTER TABLE watched_targets ADD COLUMN image_url TEXT" if not pg_mode else "ALTER TABLE watched_targets ADD COLUMN IF NOT EXISTS image_url TEXT",
+        "ALTER TABLE saved_deals ADD COLUMN last_notified_price REAL" if not pg_mode else "ALTER TABLE saved_deals ADD COLUMN IF NOT EXISTS last_notified_price DOUBLE PRECISION",
+        "ALTER TABLE saved_deals ADD COLUMN notify_on TEXT DEFAULT 'any_change'" if not pg_mode else "ALTER TABLE saved_deals ADD COLUMN IF NOT EXISTS notify_on TEXT DEFAULT 'any_change'",
+    ):
+        try:
+            cur.execute(alter_stmt)
+        except Exception:
+            pass
+
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_targets_user_active ON watched_targets(user_id, is_active)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_price_logs_target_time ON watched_price_logs(target_id, checked_at)")
     conn.commit()
     conn.close()
 
@@ -358,6 +1431,7 @@ def ensure_db_ready():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     ensure_aivi_bh_image()
     ensure_soko_bh_image()
     ensure_talabat_mart_bh_image()
@@ -368,13 +1442,755 @@ async def lifespan(app: FastAPI):
     ensure_bbw_bh_image()
     ensure_miniso_bh_image()
     ensure_db_ready()
-    yield
+    start_background_monitor()
+    try:
+        yield
+    finally:
+        stop_background_monitor()
 
 
-app = FastAPI(title="صيدة — لقطات وخصومات البحرين", lifespan=lifespan)
+app = FastAPI(title="صيدة — لقطات وخصومات وسوق المستعمل في البحرين", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 setup_google_auth(app)
 app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != "/wishlist"]
+
+
+def _get_user_targets(user_id: int) -> list[dict[str, Any]]:
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "SELECT * FROM watched_targets WHERE user_id = ? ORDER BY created_at DESC"),
+            (int(user_id),),
+        )
+        rows = []
+        for raw_r in cur.fetchall():
+            d = _row_to_dict(raw_r)
+            d["checked_ago"] = format_time_ago(d.get("last_checked_at"))
+            d["added_ago"] = format_time_ago(d.get("created_at"))
+            d["current_price_fmt"] = (
+                f"{float(d['current_price']):.3f} {html.escape(str(d.get('currency') or 'BHD'))}"
+                if d.get("current_price") is not None
+                else "جاري الجلب"
+            )
+            rows.append(d)
+        return rows
+    finally:
+        conn.close()
+
+
+@app.get("/api/telegram/status")
+def api_telegram_status(request: Request, sync: int = 0):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    if sync == 1:
+        sync_telegram_bot_links()
+    user_id = int(user["id"])
+    bot_username = get_telegram_bot_username()
+    deep_link = ""
+    link_command = ""
+
+    conn = get_db()
+    try:
+        link_info = _get_linked_telegram_for_user(conn, user_id)
+        if bot_username and TARGET_BOT_TOKEN and not link_info.get("telegram_chat_id"):
+            cur = conn.cursor()
+            cur.execute(_sql(conn, "SELECT token FROM telegram_link_challenges WHERE user_id = ? AND kind = 'deep' AND expires_at > ?"), (user_id, time.time()))
+            token = _row_to_dict(cur.fetchone()).get("token")
+            if not token:
+                token = secrets.token_urlsafe(24)
+                _telegram_challenge(conn, user_id, "deep", token, None, 600)
+                conn.commit()
+            deep_link = f"https://t.me/{bot_username}?start=link_{token}"
+            link_command = f"/start link_{token}"
+    finally:
+        conn.close()
+
+    linked_chat_id = str(link_info.get("telegram_chat_id") or "").strip()
+    return JSONResponse(headers={"Cache-Control": "no-store"}, content={
+        "ok": True,
+        "linked": bool(linked_chat_id),
+        "telegram_chat_id": linked_chat_id,
+        "telegram_username": str(link_info.get("telegram_username") or ""),
+        "telegram_first_name": str(link_info.get("telegram_first_name") or ""),
+        "bot_username": bot_username,
+        "deep_link": deep_link,
+        "link_command": link_command,
+        "connection_state": ("webhook" if TG_WEBHOOK_SECRET else _TG_CONNECTION_STATE) if TARGET_BOT_TOKEN else "missing_token",
+    })
+
+
+@app.post("/api/telegram/link")
+async def api_telegram_manual_link(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    chat_id = str(payload.get("telegram_chat_id") or "").strip()
+    code = str(payload.get("code") or "").strip()
+    if not re.fullmatch(r"[1-9]\d{4,19}", chat_id) or not TARGET_BOT_TOKEN:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "رقم المحادثة غير صحيح أو البوت غير مهيأ"})
+    uid = int(user["id"])
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql(conn, "SELECT * FROM telegram_link_challenges WHERE user_id = ? AND kind = 'manual'"), (uid,))
+        row = _row_to_dict(cur.fetchone())
+        now = time.time()
+        if code:
+            if not row or row.get("chat_id") != chat_id or float(row["expires_at"]) <= now or int(row.get("attempts") or 0) >= 5:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "انتهت صلاحية الرمز أو المحاولات. اطلب رمزاً جديداً."})
+            cur.execute(_sql(conn, "UPDATE telegram_link_challenges SET attempts = attempts + 1 WHERE user_id = ? AND kind = 'manual' AND attempts < 5 AND token = ?"), (uid, row["token"]))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return JSONResponse(status_code=400, content={"ok": False, "error": "اطلب رمزاً جديداً"})
+            if not hmac.compare_digest(str(row["token"]), _manual_code_hash(uid, chat_id, code)):
+                conn.commit()
+                return JSONResponse(status_code=400, content={"ok": False, "error": "رمز التحقق غير صحيح"})
+            _save_telegram_link(conn, uid, chat_id)
+            conn.commit()
+        else:
+            if row and now - float(row["created_at"]) < 60:
+                return JSONResponse(status_code=429, content={"ok": False, "error": "انتظر دقيقة قبل طلب رمز آخر"})
+            otp = f"{secrets.randbelow(1000000):06d}"
+            _telegram_challenge(conn, uid, "manual", _manual_code_hash(uid, chat_id, otp), chat_id, 300)
+            conn.commit()
+            if not send_target_telegram_alert(chat_id, f"رمز ربط حساب صيدة: <code>{otp}</code>\nصالح لمدة 5 دقائق. لا تشاركه مع أحد."):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "تعذر إرسال الرمز. افتح البوت واضغط Start أولاً."})
+            return {"ok": True, "verification_required": True}
+    finally:
+        conn.close()
+    test_sent = send_target_telegram_alert(chat_id, "✅ <b>تم ربط حسابك في صيدة البحرين!</b>")
+    return {"ok": True, "telegram_chat_id": chat_id, "test_sent": test_sent}
+
+
+@app.post("/api/telegram/unlink")
+def api_telegram_unlink(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    user_id = int(user["id"])
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(_sql(conn, "DELETE FROM user_telegram_links WHERE user_id = ?"), (user_id,))
+        cur.execute(_sql(conn, "DELETE FROM telegram_link_challenges WHERE user_id = ?"), (user_id,))
+        cur.execute(_sql(conn, "UPDATE watched_targets SET telegram_chat_id = NULL WHERE user_id = ?"), (user_id,))
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.post("/api/telegram/webhook")
+async def api_telegram_webhook(request: Request):
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not TG_WEBHOOK_SECRET or not hmac.compare_digest(supplied, TG_WEBHOOK_SECRET):
+        return JSONResponse(status_code=403, content={"ok": False})
+    try:
+        upd = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False})
+    _process_telegram_update(upd)
+    return {"ok": True}
+
+
+@app.post("/api/targets/preview")
+async def api_targets_preview(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    raw_url = str(payload.get("product_url") or payload.get("url") or "").strip()
+    if raw_url.startswith("//"):
+        raw_url = "https:" + raw_url
+    if not _validate_public_product_url(raw_url):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "رابط غير صالح — يجب أن يبدأ بـ http:// أو https://"})
+
+    scraped = scrape_product_from_url(raw_url)
+    return {
+        "ok": True,
+        "price_found": bool(scraped.get("ok")),
+        "store_name": scraped.get("store_name") or _detect_store_name_from_url(raw_url),
+        "product_title": scraped.get("product_title") or "",
+        "image_url": scraped.get("image_url") or "",
+        "price": scraped.get("price"),
+        "currency": scraped.get("currency") or "BHD",
+        "warning": None if scraped.get("ok") else scraped.get("error"),
+    }
+
+
+@app.get("/api/targets")
+def api_targets_list(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized", "items": []})
+    items = _get_user_targets(int(user["id"]))
+    active_count = sum(1 for x in items if int(x.get("is_active") or 0) == 1)
+    return {
+        "ok": True,
+        "count": len(items),
+        "active_count": active_count,
+        "max_allowed": MAX_TARGET_PRODUCTS_PER_USER,
+        "items": items,
+    }
+
+
+@app.post("/api/targets")
+async def api_targets_add(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    raw_url = str(payload.get("product_url") or payload.get("url") or "").strip()
+    if raw_url.startswith("//"):
+        raw_url = "https:" + raw_url
+    if not _validate_public_product_url(raw_url):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "يرجى إدخال رابط منتج صحيح يبدأ بـ http:// أو https://"})
+
+    notify_on = str(payload.get("notify_on") or "any_change").strip()
+    if notify_on not in {"any_change", "drop_only"}:
+        notify_on = "any_change"
+
+    user_id = int(user["id"])
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        linked_tg = _get_linked_telegram_for_user(conn, user_id)
+        tg_chat_id = str(linked_tg.get("telegram_chat_id") or "").strip()
+        if not tg_chat_id:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "اربط حساب تيليجرام أولاً"})
+
+        cur.execute(
+            _sql(conn, "SELECT id FROM watched_targets WHERE user_id = ? AND product_url = ?"),
+            (user_id, raw_url),
+        )
+        existing = cur.fetchone()
+        if not existing:
+            cur.execute(
+                _sql(conn, "SELECT COUNT(*) AS cnt FROM watched_targets WHERE user_id = ? AND COALESCE(is_active, 1) = 1"),
+                (user_id,),
+            )
+            active_cnt = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
+            if active_cnt >= MAX_TARGET_PRODUCTS_PER_USER:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": f"وصلت للحد الأقصى ({MAX_TARGET_PRODUCTS_PER_USER} منتجات مراقبة). احذف منتجاً قديماً أولاً ثم أضف الجديد.",
+                    },
+                )
+
+        scraped = scrape_product_from_url(raw_url)
+        now = time.time()
+        store_name = str(scraped.get("store_name") or _detect_store_name_from_url(raw_url))
+        prod_title = str(scraped.get("product_title") or "").strip()[:180]
+        prod_image = str(scraped.get("image_url") or "").strip()
+        if not scraped.get("title_extracted") or not prod_title or not prod_image:
+            return JSONResponse(status_code=422, content={
+                "ok": False,
+                "error": "تعذّر جلب اسم المنتج أو صورته من المتجر. تأكد من رابط صفحة المنتج وحاول مرة أخرى. لم تتم الإضافة.",
+            })
+        curr_price = float(scraped["price"]) if scraped.get("ok") and scraped.get("price") is not None else None
+        curr_code = str(scraped.get("currency") or "BHD")
+        status_txt = "ok" if scraped.get("ok") and curr_price is not None else "error"
+        err_txt = None if status_txt == "ok" else str(scraped.get("error") or "تعذّر قراءة السعر")
+
+        if existing:
+            t_id = int(_row_to_dict(existing)["id"])
+            cur.execute(
+                _sql(
+                    conn,
+                    """
+                    UPDATE watched_targets
+                    SET store_name = ?, product_title = ?, image_url = COALESCE(NULLIF(?, ''), image_url),
+                        currency = ?, current_price = COALESCE(?, current_price),
+                        telegram_chat_id = ?, notify_on = ?, is_active = 1,
+                        last_status = ?, last_error = ?, last_checked_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                ),
+                (store_name, prod_title, prod_image, curr_code, curr_price, tg_chat_id, notify_on, status_txt, err_txt, now, now, t_id),
+            )
+        else:
+            cur.execute(
+                _sql(
+                    conn,
+                    """
+                    INSERT INTO watched_targets (
+                        user_id, user_email, telegram_chat_id, product_url,
+                        store_name, product_title, image_url, currency, current_price,
+                        last_notified_price, notify_on, is_active,
+                        last_status, last_error, last_checked_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?, ?, ?)
+                    """,
+                ),
+                (
+                    user_id,
+                    str(user.get("email") or ""),
+                    tg_chat_id,
+                    raw_url,
+                    store_name,
+                    prod_title,
+                    prod_image,
+                    curr_code,
+                    curr_price,
+                    notify_on,
+                    status_txt,
+                    err_txt,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            cur.execute(_sql(conn, "SELECT id AS new_id FROM watched_targets WHERE user_id = ? AND product_url = ?"), (user_id, raw_url))
+            t_id = int(_row_to_dict(cur.fetchone()).get("new_id") or 0)
+
+        if curr_price is not None and t_id > 0:
+            cur.execute(
+                _sql(
+                    conn,
+                    """
+                    INSERT INTO watched_price_logs (target_id, user_id, source_kind, ref_key, price, currency, checked_at)
+                    VALUES (?, ?, 'target', ?, ?, ?, ?)
+                    """,
+                ),
+                (t_id, user_id, str(t_id), curr_price, curr_code, now),
+            )
+
+        conn.commit()
+        return {
+            "ok": True,
+            "id": t_id,
+            "product_title": prod_title,
+            "image_url": prod_image,
+            "store_name": store_name,
+            "current_price": curr_price,
+            "currency": curr_code,
+            "last_status": status_txt,
+            "error": err_txt,
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/targets/{target_id}/history")
+def api_targets_history(target_id: int, request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    uid = int(user["id"])
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql(conn, "SELECT id FROM watched_targets WHERE id = ? AND user_id = ?"), (target_id, uid))
+        if not cur.fetchone():
+            return JSONResponse(status_code=404, content={"ok": False, "error": "المنتج غير موجود"})
+        cur.execute(_sql(conn, "SELECT price, currency, checked_at FROM watched_price_logs WHERE target_id = ? AND user_id = ? AND source_kind = 'target' ORDER BY checked_at DESC LIMIT 30"), (target_id, uid))
+        return {"ok": True, "items": [_row_to_dict(r) for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+@app.post("/api/targets/{target_id}/delete")
+def api_targets_delete(target_id: int, request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(_sql(conn, "DELETE FROM watched_price_logs WHERE target_id = ? AND user_id = ? AND source_kind = 'target'"), (int(target_id), int(user["id"])))
+        cur.execute(
+            _sql(conn, "DELETE FROM watched_targets WHERE id = ? AND user_id = ?"),
+            (int(target_id), int(user["id"])),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.post("/api/targets/run-check")
+def api_targets_run_check(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    stats = run_price_monitoring_cycle(int(user["id"]))
+    if stats.get("busy"):
+        return JSONResponse(status_code=409, content={"ok": False, "error": "هناك فحص جارٍ بالفعل"})
+    return {"ok": True, "stats": stats}
+
+
+@app.get("/targets", response_class=HTMLResponse)
+def page_targets(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        body = """
+        <div class="wishlist-empty">
+            <div style="font-size:2.4rem; margin-bottom:10px;">🎯</div>
+            <h1 style="font-size:1.45rem; font-weight:900; margin-bottom:8px;">سجّل دخولك لفتح قسم استهداف ومراقبة المنتجات</h1>
+            <p style="color:var(--text-secondary); font-size:0.94rem; margin-bottom:20px;">
+                اربط حسابك في تيليجرام بنقرة واحدة، وأضف حتى 10 منتجات من أي متجر لمراقبة أسعارها لحظة بلحظة.
+            </p>
+            <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+                <a href="/login/google?next=%2Ftargets" class="btn-primary">دخول سريع بقوقل</a>
+                <a href="/login" class="btn-outline">دخول بالإيميل</a>
+            </div>
+        </div>
+        """
+        return render_layout("استهداف ومراقبة منتج", "targets", body, user=None)
+
+    body = f"""
+    <section class="wishlist-banner">
+        <div>
+            <div class="hero-badge" style="margin-bottom:8px;">🎯 استهداف ومراقبة منتج • ربط تيليجرام الذكي</div>
+            <h1 class="sec-title" style="font-size:1.55rem;">رادار مراقبة الأسعار من أي متجر</h1>
+            <div class="sec-sub">أولاً اربط حسابك ببوت تيليجرام، ثم الصق رابط أي منتج لنجلب اسمه وصورته وسعره ونراقبه لك تلقائياً (حد أقصى {MAX_TARGET_PRODUCTS_PER_USER} منتجات).</div>
+        </div>
+        <div class="sec-head-actions">
+            <span class="tag-pill" id="targetsQuotaPill">0 / {MAX_TARGET_PRODUCTS_PER_USER} منتجات</span>
+            <button type="button" id="runCheckNowBtn" class="btn-outline">🔄 فحص الأسعار الآن</button>
+        </div>
+    </section>
+
+    <section class="hero-showcase" style="margin-bottom:20px; border-color:rgba(56, 189, 248, 0.35);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+            <div>
+                <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                    <span style="font-size:1.2rem;">✈️</span>
+                    <strong style="font-size:1.05rem;">الخطوة 1: ربط إشعارات تيليجرام بحسابك</strong>
+                    <span id="tgStatusBadge" class="badge-promo">جاري التحقق...</span>
+                </div>
+                <div id="tgStatusDesc" style="font-size:0.84rem; color:var(--text-secondary);">
+                    اربط حسابك ببوت صيدة بنقرة واحدة لتصلك التنبيهات على حسابك الشخصي فور تغير الأسعار.
+                </div>
+            </div>
+            <div id="tgConnectActions" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <a id="tgDeepLinkBtn" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true" class="btn-primary" style="background:linear-gradient(135deg,#0088cc,#229ED9); opacity:.65;">
+                    جاري تجهيز رابط تيليجرام...
+                </a>
+                <button type="button" id="tgUnlinkBtn" class="btn-outline" style="color:#F87171; display:none;">فصل الربط</button>
+            </div>
+        </div>
+        <div style="font-size:0.84rem; color:var(--text-secondary); margin-top:10px;">
+            اضغط زر الربط، ثم اضغط Start (بدء) في بوت تيليجرام، وارجع لهذه الصفحة. يتم تأكيد الربط تلقائياً بدون إدخال أي أرقام.
+        </div>
+        <div id="tgFallback" style="display:none; margin-top:12px; border-top:1px solid var(--border-color); padding-top:10px;">
+            <details>
+                <summary style="cursor:pointer;">لم يتم الربط؟ طريقة احتياطية</summary>
+                <p style="font-size:.85rem; margin:8px 0;">انسخ الأمر التالي وأرسله كاملاً في محادثة البوت. رمز الربط خاص بحسابك، لا تشاركه مع أي شخص.</p>
+                <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                    <input id="tgLinkCommand" readonly dir="ltr" style="flex:1; min-width:220px;" aria-label="أمر الربط الخاص بك" />
+                    <button type="button" class="btn-outline" id="tgCopyCommand">نسخ أمر الربط</button>
+                    <a id="tgPlainBot" class="btn-outline" target="_blank" rel="noopener noreferrer">فتح البوت</a>
+                </div>
+            </details>
+        </div>
+        <p id="tgConnectionHint" role="status" style="font-size:.84rem; color:var(--text-secondary); margin-top:8px;"></p>
+    </section>
+
+    <section class="filter-bar" style="flex-direction:column; align-items:stretch; gap:12px; margin-bottom:22px;">
+        <div style="display:flex; align-items:center; gap:8px;">
+            <span style="font-size:1.1rem;">🔗</span>
+            <strong style="font-size:0.98rem;">الخطوة 2: الصق رابط المنتج واضغط ابدأ المراقبة</strong>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+            <input type="url" id="targetUrlInput" placeholder="الصق رابط المنتج هنا (من نون، أمازون، ميكروليس، شي إن، أو أي متجر...)" style="flex:2; min-width:240px;" />
+            <select id="targetNotifyMode">
+                <option value="any_change">تنبيه عند أي تغيير في السعر</option>
+                <option value="drop_only">تنبيه عند نزول السعر فقط</option>
+            </select>
+            <button type="button" id="addTargetBtn" class="btn-primary">+ ابدأ المراقبة</button>
+        </div>
+
+        <div style="font-size:0.84rem; color:var(--text-secondary);">سيتم جلب اسم المنتج وصورته وسعره تلقائياً عند الضغط على ابدأ المراقبة.</div>
+    </section>
+
+    <div class="products-grid" id="targetsGrid"></div>
+    <section id="targetHistoryPanel" class="hero-showcase" style="display:none; margin-top:20px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <strong>📊 آخر 30 قراءة للسعر</strong>
+            <button type="button" id="closeTargetHistory" class="btn-outline">إغلاق</button>
+        </div>
+        <div id="targetHistoryRows" style="margin-top:12px;"></div>
+    </section>
+    """
+
+    script = r"""
+    <script>
+        let _tgLinked = false;
+        let _tgStatusBusy = false;
+        let _tgStatusKnown = false;
+        let _tgUnlinkBusy = false;
+        let _tgPollTimer = null;
+        const deepBtn = document.getElementById('tgDeepLinkBtn');
+        const unlinkBtn = document.getElementById('tgUnlinkBtn');
+        const tgBadge = document.getElementById('tgStatusBadge');
+        const tgDesc = document.getElementById('tgStatusDesc');
+        const tgFallback = document.getElementById('tgFallback');
+        const tgCommand = document.getElementById('tgLinkCommand');
+        const tgHint = document.getElementById('tgConnectionHint');
+        const tgPlainBot = document.getElementById('tgPlainBot');
+        document.getElementById('tgCopyCommand').addEventListener('click', async () => {
+            if (!tgCommand.value) return;
+            try {
+                await navigator.clipboard.writeText(tgCommand.value);
+                showToast('تم نسخ أمر الربط، أرسله إلى البوت كاملاً');
+            } catch (err) {
+                tgCommand.focus(); tgCommand.select();
+                showToast('انسخ الأمر المحدد وأرسله إلى البوت');
+            }
+        });
+
+        async function loadTelegramStatus(syncNow = false) {
+            if (_tgStatusBusy || _tgUnlinkBusy) return;
+            _tgStatusBusy = true;
+            try {
+                const res = await fetch(syncNow ? '/api/telegram/status?sync=1' : '/api/telegram/status', {cache:'no-store'});
+                if (!res.ok) throw new Error('status');
+                const st = await res.json();
+                if (!st.ok) throw new Error('status');
+                const wasLinked = _tgLinked;
+                _tgLinked = Boolean(st.linked);
+                _tgStatusKnown = true;
+                tgFallback.style.display = !_tgLinked && st.link_command ? 'block' : 'none';
+                tgCommand.value = st.link_command || '';
+                if (st.bot_username) tgPlainBot.href = 'https://t.me/' + encodeURIComponent(st.bot_username);
+                const messages = {
+                    missing_token: 'إعدادات اتصال البوت غير مكتملة. تواصل مع إدارة الموقع.',
+                    invalid_token: 'توكن البوت غير صالح. يرجى مراجعة إعدادات الإدارة.',
+                    wrong_bot: 'توكن البوت لا يطابق اسم البوت المحدد.',
+                    webhook_conflict: 'تعارض Webhook مع Polling. يجب على الإدارة مراجعة إعدادات البوت.',
+                    poll_conflict: 'يوجد تعارض في استقبال الرسائل. يجب تشغيل نسخة واحدة من مستقبِل البوت.',
+                    processing_error: 'تعذر معالجة رسالة الربط مؤقتاً. يرجى المحاولة مجدداً.',
+                    network_error: 'تعذر الاتصال بخدمة تيليجرام مؤقتاً.',
+                    waiting: 'جاري التحقق من اتصال البوت...',
+                    webhook: 'استقبال الرسائل مضبوط على Webhook.',
+                    ok: 'اتصال خادم الموقع بتيليجرام يعمل.'
+                };
+                tgHint.textContent = messages[st.connection_state] || '';
+                if (_tgLinked) {
+                    tgBadge.className = 'badge-real';
+                    tgBadge.textContent = '🟢 مربوط بنجاح';
+                    const who = st.telegram_username ? '@' + st.telegram_username : (st.telegram_first_name || 'حسابك الشخصي');
+                    tgDesc.textContent = 'تم ربط ' + who + ' بنجاح. إشعارات الأسعار مفعّلة.';
+                    unlinkBtn.style.display = 'inline-flex';
+                    deepBtn.style.display = 'none';
+                    if (!wasLinked && syncNow) showToast('✅ تم ربط تيليجرام بنجاح');
+                } else {
+                    tgBadge.className = 'badge-promo';
+                    tgBadge.textContent = 'غير مربوط بعد';
+                    tgDesc.textContent = st.deep_link ? 'افتح بوت صيدة واضغط Start، وسيتم الربط هنا تلقائياً.' : 'رابط البوت غير متاح حالياً، سنحاول مجدداً.';
+                    unlinkBtn.style.display = 'none';
+                    deepBtn.style.display = 'inline-flex';
+                    deepBtn.href = st.deep_link || '#';
+                    deepBtn.setAttribute('aria-disabled', st.deep_link ? 'false' : 'true');
+                    deepBtn.style.opacity = st.deep_link ? '1' : '.65';
+                    deepBtn.textContent = st.deep_link ? '✈️ اربط حسابك بتيليجرام الآن' : 'جاري تجهيز رابط تيليجرام...';
+                }
+            } catch (err) {
+                if (!_tgStatusKnown) {
+                    tgBadge.textContent = 'تعذر التحقق مؤقتاً';
+                    tgDesc.textContent = 'جاري إعادة محاولة الاتصال. تأكد من اتصالك بالإنترنت.';
+                }
+            } finally {
+                _tgStatusBusy = false;
+            }
+        }
+
+        function scheduleTelegramStatus() {
+            clearTimeout(_tgPollTimer);
+            _tgPollTimer = setTimeout(async () => {
+                if (!_tgLinked && !document.hidden) await loadTelegramStatus(true);
+                scheduleTelegramStatus();
+            }, 5000);
+        }
+        deepBtn.addEventListener('click', function(event) {
+            if (this.getAttribute('aria-disabled') === 'true') {
+                event.preventDefault();
+                loadTelegramStatus(false);
+                return;
+            }
+            tgDesc.textContent = 'اضغط Start داخل تيليجرام ثم ارجع هنا. جاري انتظار الربط...';
+            scheduleTelegramStatus();
+        });
+        window.addEventListener('focus', () => loadTelegramStatus(true));
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) loadTelegramStatus(true);
+        });
+        unlinkBtn.addEventListener('click', async function() {
+            if (_tgStatusBusy || _tgUnlinkBusy) return;
+            _tgUnlinkBusy = true;
+            this.disabled = true;
+            try {
+                const res = await fetch('/api/telegram/unlink', {method:'POST'});
+                const d = await res.json();
+                if (!res.ok || !d.ok) throw new Error('unlink');
+                _tgLinked = false;
+                showToast('تم فصل حساب تيليجرام');
+            } catch (err) {
+                showToast('⚠️ تعذر فصل الحساب، حاول مرة أخرى');
+            } finally {
+                _tgUnlinkBusy = false;
+                this.disabled = false;
+                await loadTelegramStatus(false);
+            }
+        });
+
+        async function loadTargets() {
+            const res = await fetch('/api/targets');
+            if (!res.ok) return;
+            const data = await res.json();
+            const quotaEl = document.getElementById('targetsQuotaPill');
+            if (quotaEl) {
+                quotaEl.textContent = `${data.active_count} / ${data.max_allowed} منتجات`;
+            }
+            const grid = document.getElementById('targetsGrid');
+            if (!data.items || !data.items.length) {
+                grid.innerHTML = `
+                    <div class="wishlist-empty" style="grid-column: 1 / -1;">
+                        <div style="font-size:2.3rem; margin-bottom:10px;">🎯</div>
+                        <h2 style="font-size:1.25rem; font-weight:900; margin-bottom:8px;">ما في منتجات مستهدفة حالياً</h2>
+                        <p style="color:var(--text-secondary); font-size:0.92rem;">الصق رابط أي منتج في الخانة بالأعلى لنجلب اسمه وصورته ونبدأ مراقبته فوراً.</p>
+                    </div>
+                `;
+                return;
+            }
+            grid.innerHTML = data.items.map(item => {
+                const statusBadge = item.last_status === 'ok'
+                    ? `<span class="badge-real">🟢 نشط</span>`
+                    : `<span class="badge-promo">⚠️ ${escapeHtml(item.last_error || 'بانتظار المحاولة')}</span>`;
+                const modeLabel = item.notify_on === 'drop_only' ? 'نزول السعر فقط' : 'أي تغيير في السعر';
+                const imgSrc = (item.image_url && /^https?:\/\//i.test(item.image_url)) ? item.image_url : '/favicon.svg';
+                return `
+                    <article class="deal-card">
+                        <div class="deal-thumb" style="height:175px;">
+                            <div class="badges-top-right">${statusBadge}</div>
+                            <span class="badge-store">${escapeHtml(item.store_name || 'متجر')}</span>
+                            <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(item.product_title || '')}" loading="lazy" onerror="this.onerror=null; this.src='/favicon.svg';" />
+                        </div>
+                        <div class="deal-body">
+                            <div class="deal-cat">آخر فحص: ${escapeHtml(item.checked_ago || 'الآن')}</div>
+                            <h3 class="deal-title" title="${escapeHtml(item.product_title || item.product_url)}">${escapeHtml(item.product_title || item.product_url)}</h3>
+                            <div class="price-row" style="background:var(--bg-input); padding:9px 11px; border-radius:11px; border:1px solid var(--border-color); justify-content:space-between;">
+                                <span class="price-now">${escapeHtml(item.current_price_fmt)}</span>
+                                <span style="font-size:0.74rem; color:var(--text-secondary); font-weight:700;">${modeLabel}</span>
+                            </div>
+                            <div class="card-actions" style="grid-template-columns: 1fr auto auto;">
+                                <a href="${escapeHtml(item.product_url)}" target="_blank" rel="noopener" class="btn-buy">فتح المنتج ↗</a>
+                                <button type="button" class="btn-hist" onclick="loadTargetHistory(${item.id})">📊 السجل</button>
+                                <button type="button" class="btn-hist btn-save saved" onclick="deleteTarget(${item.id}, this)">حذف</button>
+                            </div>
+                        </div>
+                    </article>
+                `;
+            }).join('');
+        }
+
+        document.getElementById('addTargetBtn').addEventListener('click', async function() {
+            const urlInp = document.getElementById('targetUrlInput');
+            const modeSel = document.getElementById('targetNotifyMode');
+            const product_url = (urlInp.value || '').trim();
+            if (!_tgLinked) { showToast('⚠️ اربط تيليجرام أولاً'); return; }
+            if (!/^https?:\/\//i.test(product_url)) {
+                showToast('⚠️ يرجى لصق رابط منتج صحيح أولاً');
+                return;
+            }
+            this.disabled = true;
+            urlInp.disabled = true;
+            modeSel.disabled = true;
+            this.textContent = 'جاري جلب بيانات المنتج وبدء المراقبة...';
+            try {
+                const res = await fetch('/api/targets', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ product_url, notify_on: modeSel.value })
+                });
+                const d = await res.json();
+                if (!res.ok || !d.ok) {
+                    showToast('⚠️ ' + (d.error || 'تعذرت الإضافة'));
+                } else {
+                    urlInp.value = '';
+                    showToast(d.last_status === 'ok' ? '✅ تمت إضافة المنتج وبدء المراقبة!' : '⚠️ تمت إضافة المنتج بالاسم والصورة، وستتم إعادة محاولة جلب السعر تلقائياً.');
+                    await loadTargets();
+                }
+            } catch (err) {
+                showToast('⚠️ تعذر الاتصال، حاول مرة أخرى');
+            } finally {
+                this.disabled = false;
+                urlInp.disabled = false;
+                modeSel.disabled = false;
+                this.textContent = '+ ابدأ المراقبة';
+            }
+        });
+
+        async function loadTargetHistory(id) {
+            try {
+                const res = await fetch('/api/targets/' + id + '/history');
+                const d = await res.json();
+                if (!res.ok || !d.ok) { showToast('⚠️ تعذر جلب السجل'); return; }
+                const panel = document.getElementById('targetHistoryPanel');
+                const rows = document.getElementById('targetHistoryRows');
+                rows.replaceChildren();
+                for (const item of d.items) {
+                    const line = document.createElement('div');
+                    line.style.cssText = 'padding:8px 0;border-bottom:1px solid var(--border-color);';
+                    line.textContent = new Date(Number(item.checked_at) * 1000).toLocaleString('ar-BH') + ' — ' + Number(item.price).toFixed(3) + ' ' + (item.currency || 'BHD');
+                    rows.appendChild(line);
+                }
+                if (!d.items.length) rows.textContent = 'لا توجد قراءات بعد';
+                panel.style.display = 'block';
+                panel.scrollIntoView({behavior:'smooth', block:'nearest'});
+            } catch (err) { showToast('⚠️ تعذر الاتصال'); }
+        }
+        document.getElementById('closeTargetHistory').addEventListener('click', () => document.getElementById('targetHistoryPanel').style.display = 'none');
+
+        async function deleteTarget(id, btn) {
+            const res = await fetch('/api/targets/' + id + '/delete', { method: 'POST' });
+            const d = await res.json();
+            if (d.ok) {
+                showToast('تم حذف المنتج من المراقبة');
+                await loadTargets();
+            }
+        }
+
+        document.getElementById('runCheckNowBtn').addEventListener('click', async function() {
+            this.disabled = true;
+            this.textContent = 'جاري الفحص...';
+            try {
+                const res = await fetch('/api/targets/run-check', { method: 'POST' });
+                const d = await res.json();
+                if (d.ok) {
+                    showToast(`✅ تم فحص ${d.stats.targets_checked} منتج مستهدف و ${d.stats.favorites_checked} عنصر مفضلة`);
+                    await loadTargets();
+                } else { showToast('⚠️ ' + (d.error || 'تعذر الفحص')); }
+            } finally {
+                this.disabled = false;
+                this.textContent = '🔄 فحص الأسعار الآن';
+            }
+        });
+
+        loadTelegramStatus(false);
+        scheduleTelegramStatus();
+        loadTargets();
+    </script>
+    """
+    return render_layout("استهداف ومراقبة منتج", "targets", body, script, user=user)
 
 
 def apply_affiliate(raw_url: str) -> str:
@@ -422,7 +2238,9 @@ def build_header_auth_html(user: Optional[dict]) -> str:
         """
     safe_name = html.escape(user.get("name") or "هلا بيك")
     return f"""
-        <a href="/wishlist" class="btn-primary">⭐ المفضلة</a>
+        <a href="/used/new" class="btn-primary">+ بيع مستعمل</a>
+        <a href="/my-used" class="btn-outline">📦 إعلاناتي</a>
+        <a href="/wishlist" class="btn-outline">⭐ المفضلة</a>
         <span style="font-size:0.82rem; font-weight:800; color:var(--text-secondary); white-space:nowrap;">{safe_name}</span>
         <a href="/logout" class="btn-outline">خروج</a>
     """
@@ -431,6 +2249,15 @@ def build_header_auth_html(user: Optional[dict]) -> str:
 def resolve_local_product_image(sku: Any, store: Any) -> str:
     sku_str = str(sku or "").strip()
     store_str = str(store or "").strip().lower()
+    if sku_str and store_str:
+        safe_sku = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in sku_str)
+        safe_store = "".join(ch if ch.isalnum() or ch in {"_", "-"} else "_" for ch in store_str)
+        if safe_sku and safe_store:
+            prod_dir = STATIC_DIR / "products" / safe_store
+            if prod_dir.exists():
+                match_img = next(prod_dir.glob(f"{safe_sku}_*.*"), None)
+                if match_img and match_img.is_file() and match_img.stat().st_size > 300:
+                    return f"/static/products/{safe_store}/{match_img.name}"
     if store_str == "microless_bh":
         if sku_str:
             safe_sku = "".join(ch for ch in sku_str if ch.isalnum() or ch in {"_", "-"})
@@ -478,6 +2305,147 @@ def resolve_local_product_image(sku: Any, store: Any) -> str:
         if MINISO_IMAGE_PATH.exists():
             return "/static/miniso_bh.png"
     return ""
+
+
+def _parse_images_json(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw if x]
+    try:
+        arr = json.loads(str(raw))
+        if isinstance(arr, list):
+            return [str(x) for x in arr if x]
+    except Exception:
+        pass
+    return []
+
+
+def _delete_used_image_files(images_raw: Any) -> None:
+    for img_url in _parse_images_json(images_raw):
+        if not img_url.startswith("/static/uploads/used/"):
+            continue
+        fname = Path(img_url).name
+        if not fname:
+            continue
+        target = (USED_UPLOADS_DIR / fname).resolve()
+        try:
+            if target.parent == USED_UPLOADS_DIR.resolve() and target.is_file():
+                target.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
+    if not upload or not upload.filename:
+        return None
+    ctype = (upload.content_type or "").lower()
+    ext_orig = Path(upload.filename).suffix.lower()
+    if ctype and not ctype.startswith("image/") and ext_orig not in {".jpg", ".jpeg", ".png", ".webp"}:
+        return None
+    raw_bytes = upload.file.read()
+    if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+        return None
+
+    uid = f"{int(time.time())}_{uuid.uuid4().hex[:10]}"
+    if _service_compress_image is not None:
+        try:
+            compressed_bytes, ext = _service_compress_image(
+                raw_bytes,
+                output_format="WEBP",
+                quality=82,
+                max_width=1280,
+            )
+            out_name = f"{uid}.{ext}"
+            (USED_UPLOADS_DIR / out_name).write_bytes(compressed_bytes)
+            return f"/static/uploads/used/{out_name}"
+        except Exception:
+            pass
+
+    if Image is not None:
+        try:
+            with Image.open(BytesIO(raw_bytes)) as im:
+                if ImageOps is not None:
+                    im = ImageOps.exif_transpose(im)
+                if im.mode in ("RGBA", "P", "LA"):
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    if im.mode == "P":
+                        im = im.convert("RGBA")
+                    bg.paste(im, mask=im.split()[-1] if "A" in im.mode else None)
+                    im = bg
+                elif im.mode != "RGB":
+                    im = im.convert("RGB")
+                max_dim = 1280
+                if max(im.size) > max_dim:
+                    im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                out_name = f"{uid}.webp"
+                out_path = USED_UPLOADS_DIR / out_name
+                im.save(out_path, format="WEBP", quality=82, method=4)
+                return f"/static/uploads/used/{out_name}"
+        except Exception:
+            pass
+
+    safe_ext = ext_orig if ext_orig in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+    out_name = f"{uid}{safe_ext}"
+    (USED_UPLOADS_DIR / out_name).write_bytes(raw_bytes)
+    return f"/static/uploads/used/{out_name}"
+
+
+def _clean_bh_phone(raw_phone: str) -> str:
+    digits = re.sub(r"\D+", "", str(raw_phone or ""))
+    if not digits:
+        return ""
+    if digits.startswith("00973"):
+        digits = digits[2:]
+    elif len(digits) == 8:
+        digits = "973" + digits
+    return digits
+
+
+def _find_matching_new_products(title: str, limit: int = 3) -> list[dict[str, Any]]:
+    words = [w.strip() for w in re.split(r"[\s\-_/|,()]+", str(title or "")) if len(w.strip()) >= 3]
+    stop = {"للبيع", "مستعمل", "نظيف", "جديد", "بحالة", "ممتازة", "جيدة", "كرتون", "ضمان", "used", "for", "sale", "with", "box", "new"}
+    keywords = [w for w in words if w.lower() not in stop][:4]
+    if not keywords:
+        return []
+    conn = get_db()
+    cur = conn.cursor()
+    like_op = "ILIKE" if (getattr(conn, "kind", "") == "pg" or is_pg()) else "LIKE"
+    try:
+        clauses = [f"name {like_op} ?" for _ in keywords]
+        params: list[Any] = [f"%{kw}%" for kw in keywords]
+        sql_q = f"""
+            SELECT sku, store, name, current_price, old_price, discount_pct, product_url, image_url
+            FROM products
+            WHERE COALESCE(in_stock, 1) = 1 AND ({' AND '.join(clauses)})
+            ORDER BY current_price ASC
+            LIMIT ?
+        """
+        cur.execute(_sql(conn, sql_q), params + [limit])
+        rows = [_row_to_dict(r) for r in cur.fetchall()]
+        if not rows and len(keywords) >= 2:
+            clauses2 = [f"name {like_op} ?" for _ in keywords[:2]]
+            params2: list[Any] = [f"%{kw}%" for kw in keywords[:2]]
+            sql_q2 = f"""
+                SELECT sku, store, name, current_price, old_price, discount_pct, product_url, image_url
+                FROM products
+                WHERE COALESCE(in_stock, 1) = 1 AND ({' AND '.join(clauses2)})
+                ORDER BY current_price ASC
+                LIMIT ?
+            """
+            cur.execute(_sql(conn, sql_q2), params2 + [limit])
+            rows = [_row_to_dict(r) for r in cur.fetchall()]
+        for r in rows:
+            st_k = (r.get("store") or "noon_bh").strip()
+            dec = STORE_META.get(st_k, {}).get("decimals", 2)
+            r["store_label"] = STORE_META.get(st_k, {}).get("label", st_k)
+            r["price_fmt"] = f"{float(r.get('current_price') or 0):.{dec}f}"
+            r["affiliate_url"] = apply_affiliate(str(r.get("product_url") or ""))
+        return rows
+    except Exception:
+        return []
+    finally:
+        conn.close()
 
 
 @app.get("/health", include_in_schema=False)
@@ -645,25 +2613,40 @@ def _store_where_clause(store: str) -> tuple[str, list[Any]]:
 
 
 @app.get("/api/summary")
-def api_summary(store: str = ""):
+def api_summary(store: str = "", include_oos: int = 0):
+    cache_key = f"{store.strip().lower()}|{int(include_oos)}"
+    now = time.time()
+    cached = _SUMMARY_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _SUMMARY_CACHE_TTL:
+        return JSONResponse(content=cached[1], headers={"Cache-Control": "public, max-age=30"})
+
     conn = get_db()
     cur = conn.cursor()
+    stock_where = "" if include_oos == 1 else "WHERE COALESCE(in_stock, 1) = 1"
+    stock_and = "" if include_oos == 1 else "AND COALESCE(in_stock, 1) = 1"
 
-    cur.execute(_sql(conn, "SELECT COUNT(*) AS cnt FROM products WHERE in_stock = 1"))
-    total_active = _row_to_dict(cur.fetchone()).get("cnt", 0) or 0
+    cur.execute(_sql(conn, """
+        SELECT
+            COUNT(*) AS total_all,
+            SUM(CASE WHEN COALESCE(in_stock, 1) = 1 THEN 1 ELSE 0 END) AS total_in_stock,
+            SUM(CASE WHEN is_real_deal = 1 AND COALESCE(in_stock, 1) = 1 THEN 1 ELSE 0 END) AS real_in_stock,
+            SUM(CASE WHEN is_real_deal = 1 THEN 1 ELSE 0 END) AS real_all
+        FROM products
+    """))
+    agg = _row_to_dict(cur.fetchone())
+    total_all = int(agg.get("total_all") or 0)
+    total_active = total_all if include_oos == 1 else int(agg.get("total_in_stock") or 0)
+    real_deals = int((agg.get("real_all") if include_oos == 1 else agg.get("real_in_stock")) or 0)
 
-    cur.execute(_sql(conn, "SELECT COUNT(*) AS cnt FROM products WHERE in_stock = 1 AND is_real_deal = 1"))
-    real_deals = _row_to_dict(cur.fetchone()).get("cnt", 0) or 0
-
-    cur.execute(_sql(conn, "SELECT COALESCE(MAX(discount_pct), 0) AS max_d, MAX(updated_at) AS last_u FROM products WHERE in_stock = 1"))
+    cur.execute(_sql(conn, f"SELECT COALESCE(MAX(discount_pct), 0) AS max_d, MAX(updated_at) AS last_u FROM products {stock_where}"))
     row = _row_to_dict(cur.fetchone())
     max_disc = round(float(row.get("max_d") or 0), 1)
     last_updated = row.get("last_u")
 
-    cur.execute(_sql(conn, """
-        SELECT store, COUNT(*) AS cnt, COALESCE(MAX(discount_pct), 0) AS max_disc
+    cur.execute(_sql(conn, f"""
+        SELECT store, COUNT(*) AS cnt, COALESCE(MAX(discount_pct), 0) AS max_disc, MAX(updated_at) AS last_u
         FROM products
-        WHERE in_stock = 1
+        {stock_where}
         GROUP BY store
     """))
     stores_stats = {}
@@ -673,6 +2656,7 @@ def api_summary(store: str = ""):
         stores_stats[st_key] = {
             "count": int(r.get("cnt") or 0),
             "max_discount": round(float(r.get("max_disc") or 0), 1),
+            "last_updated_text": format_time_ago(r.get("last_u")),
         }
 
     st_clause, st_params = _store_where_clause(store)
@@ -680,7 +2664,7 @@ def api_summary(store: str = ""):
         _sql(conn, f"""
             SELECT category, COUNT(*) AS cnt, COALESCE(MAX(discount_pct), 0) AS max_disc
             FROM products
-            WHERE in_stock = 1 AND category IS NOT NULL AND category != ''{st_clause}
+            WHERE category IS NOT NULL AND category != '' {stock_and} {st_clause}
             GROUP BY category
             ORDER BY cnt DESC
         """),
@@ -694,15 +2678,26 @@ def api_summary(store: str = ""):
             "count": int(r.get("cnt") or 0),
             "max_discount": round(float(r.get("max_disc") or 0), 0),
         })
+
+    try:
+        cur.execute(_sql(conn, "SELECT COUNT(*) AS cnt FROM used_listings WHERE status = 'approved' AND COALESCE(is_sold, 0) = 0"))
+        used_active_count = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
+    except Exception:
+        used_active_count = 0
+
     conn.close()
-    return {
-        "total_active": int(total_active),
-        "real_deals": int(real_deals),
+    payload = {
+        "total_all": total_all,
+        "total_active": total_active,
+        "real_deals": real_deals,
+        "used_active_count": used_active_count,
         "max_discount": max_disc,
         "last_updated_text": format_time_ago(last_updated),
         "stores": stores_stats,
         "categories": categories,
     }
+    _SUMMARY_CACHE[cache_key] = (now, payload)
+    return JSONResponse(content=payload, headers={"Cache-Control": "public, max-age=30"})
 
 
 @app.get("/api/products")
@@ -712,7 +2707,12 @@ def api_products(
     category: str = "",
     store: str = "",
     real_only: int = 0,
+    lowest_only: int = 0,
+    include_oos: int = 0,
     min_discount: float = 0,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    drop_24h: int = 0,
     sort: str = "recent",
     page: int = Query(1, ge=1),
     limit: int = Query(24, ge=1, le=100),
@@ -724,7 +2724,7 @@ def api_products(
     cur = conn.cursor()
 
     like_op = "ILIKE" if (getattr(conn, "kind", "") == "pg" or is_pg()) else "LIKE"
-    where = ["in_stock = 1"]
+    where: list[str] = [] if include_oos == 1 else ["COALESCE(in_stock, 1) = 1"]
     params: list[Any] = []
 
     if q.strip():
@@ -742,11 +2742,22 @@ def api_products(
             params.append(st_clean)
     if real_only == 1:
         where.append("is_real_deal = 1")
+    if lowest_only == 1:
+        where.append("current_price <= lowest_price AND lowest_price < highest_price")
+    if drop_24h == 1:
+        where.append("last_price_change_at >= ? AND discount_pct > 0")
+        params.append(time.time() - 86400)
     if min_discount > 0:
         where.append("discount_pct >= ?")
         params.append(min_discount)
+    if min_price is not None and min_price >= 0:
+        where.append("current_price >= ?")
+        params.append(float(min_price))
+    if max_price is not None and max_price > 0:
+        where.append("current_price <= ?")
+        params.append(float(max_price))
 
-    where_sql = " AND ".join(where)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
 
     order_map = {
         "recent": "last_price_change_at DESC, updated_at DESC, sku ASC",
@@ -757,7 +2768,7 @@ def api_products(
     }
     order_sql = order_map.get(sort, order_map["recent"])
 
-    cur.execute(_sql(conn, f"SELECT COUNT(*) AS cnt FROM products WHERE {where_sql}"), params)
+    cur.execute(_sql(conn, f"SELECT COUNT(*) AS cnt FROM products{where_sql}"), params)
     total = int(_row_to_dict(cur.fetchone()).get("cnt", 0) or 0)
 
     offset = (page - 1) * limit
@@ -766,9 +2777,10 @@ def api_products(
             SELECT sku, store, name, category, image_url, product_url,
                    current_price, old_price, discount_pct,
                    lowest_price, highest_price, avg_price,
-                   is_real_deal, last_price_change_at, updated_at
+                   is_real_deal, COALESCE(in_stock, 1) AS in_stock,
+                   last_price_change_at, updated_at
             FROM products
-            WHERE {where_sql}
+            {where_sql}
             ORDER BY {order_sql}
             LIMIT ? OFFSET ?
         """),
@@ -781,7 +2793,7 @@ def api_products(
         dec = STORE_META.get(st_key, {}).get("decimals", 2)
         d["store"] = st_key
         local_img = resolve_local_product_image(d.get("sku"), st_key)
-        if local_img and st_key == "microless_bh":
+        if local_img:
             d["image_url"] = local_img
         elif st_key == "microless_bh" and (STATIC_DIR / "microless_bh.png").exists():
             d["image_url"] = "/static/microless_bh.png"
@@ -803,15 +2815,22 @@ def api_products(
             d["image_url"] = "/static/bbw_bh.png"
         elif st_key == "miniso_bh" and not (d.get("image_url") or "").strip():
             d["image_url"] = "/static/miniso_bh.png"
-        d["current_price"] = round(float(d.get("current_price") or 0), dec)
+
+        curr_p = round(float(d.get("current_price") or 0), dec)
+        low_p = round(float(d.get("lowest_price") or curr_p), dec)
+        high_p = round(float(d.get("highest_price") or curr_p), dec)
+        avg_p = round(float(d.get("avg_price") or curr_p), dec)
+
+        d["current_price"] = curr_p
         d["old_price"] = round(float(d["old_price"]), dec) if d.get("old_price") is not None else None
         d["discount_pct"] = float(d.get("discount_pct") or 0)
-        d["lowest_price"] = round(float(d.get("lowest_price") or d["current_price"]), dec)
-        d["highest_price"] = round(float(d.get("highest_price") or d["current_price"]), dec)
-        d["avg_price"] = round(float(d.get("avg_price") or d["current_price"]), dec)
+        d["lowest_price"] = low_p
+        d["highest_price"] = high_p
+        d["avg_price"] = avg_p
+        d["vs_avg_pct"] = round(((avg_p - curr_p) / avg_p) * 100, 1) if avg_p > 0 and curr_p < avg_p else 0.0
         d["affiliate_url"] = apply_affiliate(d.get("product_url") or "")
         d["updated_ago"] = format_time_ago(d.get("last_price_change_at") or d.get("updated_at"))
-        d["is_lowest_now"] = 1 if d["current_price"] <= d["lowest_price"] else 0
+        d["is_lowest_now"] = 1 if curr_p <= low_p and low_p < high_p else 0
         d["is_saved"] = 1 if str(d.get("sku")) in saved_keys else 0
         items.append(d)
 
@@ -844,14 +2863,39 @@ def api_history(sku: str):
         (sku,),
     )
     hist = []
+    last_price_seen = None
+    last_ts_seen = 0.0
     for raw_r in cur.fetchall():
         r = _row_to_dict(raw_r)
+        p_val = round(float(r.get("price") or 0), dec)
+        ts_val = float(r.get("recorded_at") or 0)
+        if last_price_seen is not None and p_val == last_price_seen and (ts_val - last_ts_seen) < 600:
+            continue
+        last_price_seen = p_val
+        last_ts_seen = ts_val
         hist.append({
-            "price": round(float(r.get("price") or 0), dec),
-            "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(r.get("recorded_at") or 0))),
+            "price": p_val,
+            "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(ts_val)),
         })
     conn.close()
+
+    curr_p = float(prod_dict.get("current_price") or 0)
+    avg_p = float(prod_dict.get("avg_price") or curr_p)
+    low_p = float(prod_dict.get("lowest_price") or curr_p)
+    vs_avg_pct = round(((avg_p - curr_p) / avg_p) * 100, 1) if avg_p > 0 and curr_p < avg_p else 0.0
+
+    if prod_dict.get("is_real_deal") or vs_avg_pct >= 12:
+        verdict = f"🔥 صيدة حقيقية — أقل من متوسط السعر بـ {vs_avg_pct}%"
+    elif curr_p <= low_p and len(hist) > 1:
+        verdict = "📉 واصل لأرخص سعر مسجّل له"
+    elif avg_p > 0 and curr_p > avg_p * 1.05:
+        verdict = "⚠️ السعر الحين أعلى من متوسطه المعتاد"
+    else:
+        verdict = "📊 سعر طبيعي ضمن النطاق المعتاد"
+
     prod_dict["store"] = st_key
+    prod_dict["vs_avg_pct"] = vs_avg_pct
+    prod_dict["verdict"] = verdict
     prod_dict["affiliate_url"] = apply_affiliate(prod_dict.get("product_url") or "")
     return {"product": prod_dict, "history": hist}
 
@@ -866,7 +2910,17 @@ def api_wishlist_list(request: Request):
     cur = conn.cursor()
     try:
         cur.execute(
-            _sql(conn, "SELECT deal_key, title, price, url, created_at FROM saved_deals WHERE user_id = ? ORDER BY created_at DESC"),
+            _sql(
+                conn,
+                """
+                SELECT s.deal_key, s.title, s.price, s.url, s.target_price, s.created_at,
+                       p.current_price AS live_price, p.store AS live_store
+                FROM saved_deals s
+                LEFT JOIN products p ON p.sku = s.deal_key
+                WHERE s.user_id = ?
+                ORDER BY s.created_at DESC
+                """,
+            ),
             (int(user["id"]),),
         )
         items = []
@@ -933,6 +2987,179 @@ async def api_wishlist_toggle(request: Request):
         return {"ok": True, "saved": saved}
     except Exception as exc:
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+    finally:
+        conn.close()
+
+
+@app.post("/api/wishlist/target")
+async def api_wishlist_target(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    deal_key = str(payload.get("deal_key") or "").strip()
+    if not deal_key:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "missing_deal_key"})
+
+    raw_tp = payload.get("target_price")
+    target_val: Optional[float] = None
+    if raw_tp is not None and str(raw_tp).strip() != "":
+        try:
+            v = float(raw_tp)
+            if v > 0:
+                target_val = round(v, 3)
+        except Exception:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_target_price"})
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "UPDATE saved_deals SET target_price = ? WHERE user_id = ? AND deal_key = ?"),
+            (target_val, int(user["id"]), deal_key),
+        )
+        conn.commit()
+        return {"ok": True, "target_price": target_val}
+    finally:
+        conn.close()
+
+
+# ==============================================================================
+# USED MARKETPLACE APIs & PAGES (/used)
+# ==============================================================================
+
+@app.get("/api/used")
+def api_used_list(
+    q: str = "",
+    category: str = "",
+    area: str = "",
+    condition: str = "",
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    sort: str = "recent",
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=60),
+):
+    conn = get_db()
+    cur = conn.cursor()
+    like_op = "ILIKE" if (getattr(conn, "kind", "") == "pg" or is_pg()) else "LIKE"
+    where = ["status = 'approved'", "COALESCE(is_sold, 0) = 0"]
+    params: list[Any] = []
+
+    if q.strip():
+        where.append(f"(title {like_op} ? OR description {like_op} ?)")
+        params.extend([f"%{q.strip()}%", f"%{q.strip()}%"])
+    if category.strip():
+        where.append("category = ?")
+        params.append(category.strip())
+    if area.strip():
+        where.append("area = ?")
+        params.append(area.strip())
+    if condition.strip():
+        where.append("condition = ?")
+        params.append(condition.strip())
+    if min_price is not None and min_price >= 0:
+        where.append("price >= ?")
+        params.append(float(min_price))
+    if max_price is not None and max_price > 0:
+        where.append("price <= ?")
+        params.append(float(max_price))
+
+    where_sql = " WHERE " + " AND ".join(where)
+    order_map = {
+        "recent": "created_at DESC, id DESC",
+        "price_asc": "price ASC, id DESC",
+        "price_desc": "price DESC, id DESC",
+    }
+    order_sql = order_map.get(sort, order_map["recent"])
+
+    try:
+        cur.execute(_sql(conn, f"SELECT COUNT(*) AS cnt FROM used_listings{where_sql}"), params)
+        total = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
+        offset = (page - 1) * limit
+        cur.execute(
+            _sql(
+                conn,
+                f"""
+                SELECT id, seller_name, title, category, condition, area, price,
+                       negotiable, has_box, has_warranty, images_json, created_at
+                FROM used_listings
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+            ),
+            params + [limit, offset],
+        )
+        items = []
+        for raw_r in cur.fetchall():
+            d = _row_to_dict(raw_r)
+            imgs = _parse_images_json(d.get("images_json"))
+            d["cover_image"] = imgs[0] if imgs else "/favicon.svg"
+            d["images_count"] = len(imgs)
+            d["condition_label"] = USED_CONDITIONS.get(str(d.get("condition") or "good"), "مستعمل")
+            d["price_fmt"] = f"{float(d.get('price') or 0):.3f}".rstrip("0").rstrip(".")
+            if "." not in d["price_fmt"]:
+                d["price_fmt"] += ".00"
+            d["posted_ago"] = format_time_ago(d.get("created_at"))
+            d.pop("images_json", None)
+            items.append(d)
+        return {
+            "total": total,
+            "page": page,
+            "pages": max(1, (total + limit - 1) // limit),
+            "items": items,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/used/{listing_id}/mark-sold")
+def api_used_mark_sold(listing_id: int, request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "UPDATE used_listings SET is_sold = 1, updated_at = ? WHERE id = ? AND user_id = ?"),
+            (time.time(), int(listing_id), int(user["id"])),
+        )
+        conn.commit()
+        _invalidate_summary_cache()
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+@app.post("/api/used/{listing_id}/delete")
+def api_used_delete(listing_id: int, request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "SELECT images_json FROM used_listings WHERE id = ? AND user_id = ?"),
+            (int(listing_id), int(user["id"])),
+        )
+        row = _row_to_dict(cur.fetchone())
+        cur.execute(
+            _sql(conn, "DELETE FROM used_listings WHERE id = ? AND user_id = ?"),
+            (int(listing_id), int(user["id"])),
+        )
+        conn.commit()
+        if row:
+            _delete_used_image_files(row.get("images_json"))
+        _invalidate_summary_cache()
+        return {"ok": True}
     finally:
         conn.close()
 
@@ -1100,7 +3327,7 @@ def render_layout(
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 14px;
+            gap: 12px;
             min-height: 76px;
             flex-wrap: wrap;
             padding: 10px 0;
@@ -1126,10 +3353,6 @@ def render_layout(
             object-fit: contain;
             filter: drop-shadow(0 6px 14px rgba(255, 42, 68, 0.28));
             transition: var(--transition);
-        }}
-
-        .brand-link:hover .brand-logo-img {{
-            transform: scale(1.06) rotate(-2deg);
         }}
 
         .bahrain-chili-mark {{
@@ -1193,25 +3416,12 @@ def render_layout(
             pointer-events: none;
         }}
 
-        .seeda-animated-orb:hover {{
-            animation-play-state: paused;
-            transform: scale(1.16) rotate(14deg);
-            border-color: #FBBF24;
-            box-shadow: 0 0 32px rgba(255, 42, 68, 0.78), 0 0 18px rgba(251, 191, 36, 0.6);
-        }}
-
-        .seeda-animated-orb:hover::before {{
-            animation-duration: 1.5s;
-            border-color: #FBBF24;
-        }}
-
         .seeda-orb-img {{
             width: 76px;
             height: 76px;
             border-radius: 50%;
             object-fit: cover;
             display: block;
-            transition: transform 0.3s ease;
         }}
 
         .seeda-orb-svg {{
@@ -1220,14 +3430,10 @@ def render_layout(
             display: block;
         }}
 
-        .seeda-animated-orb:hover .seeda-orb-img {{
-            transform: scale(1.06) rotate(-14deg);
-        }}
-
         .nav-search {{
             flex: 1;
-            min-width: 220px;
-            max-width: 410px;
+            min-width: 200px;
+            max-width: 360px;
             position: relative;
         }}
 
@@ -1238,7 +3444,7 @@ def render_layout(
             color: var(--text-primary);
             padding: 9px 42px 9px 14px;
             border-radius: 999px;
-            font-size: 0.88rem;
+            font-size: 0.86rem;
             outline: none;
             transition: var(--transition);
         }}
@@ -1246,7 +3452,6 @@ def render_layout(
         .nav-search input:focus {{
             border-color: var(--bh-red-bright);
             box-shadow: 0 0 0 4px var(--bh-red-soft);
-            transform: translateY(-1px);
         }}
 
         .nav-search button {{
@@ -1259,30 +3464,25 @@ def render_layout(
             color: var(--text-secondary);
             cursor: pointer;
             font-size: 1rem;
-            transition: var(--transition);
-        }}
-
-        .nav-search button:hover {{
-            transform: translateY(-50%) scale(1.18);
         }}
 
         .nav-links {{
             display: flex;
             align-items: center;
-            gap: 6px;
+            gap: 5px;
             flex-wrap: wrap;
         }}
 
         .nav-link {{
-            padding: 7px 13px;
+            padding: 7px 12px;
             border-radius: 12px;
-            font-size: 0.88rem;
+            font-size: 0.86rem;
             font-weight: 700;
             color: var(--text-secondary);
             transition: var(--transition);
             display: inline-flex;
             align-items: center;
-            gap: 6px;
+            gap: 5px;
             flex-shrink: 0;
         }}
 
@@ -1310,8 +3510,9 @@ def render_layout(
         .nav-actions {{
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 7px;
             flex-shrink: 0;
+            flex-wrap: wrap;
         }}
 
         .theme-btn {{
@@ -1335,20 +3536,20 @@ def render_layout(
         }}
 
         .btn-outline {{
-            padding: 8px 14px;
+            padding: 8px 13px;
             border-radius: 12px;
             border: 1px solid var(--border-color);
             background: var(--bg-card);
             color: var(--text-primary);
             font-weight: 700;
-            font-size: 0.84rem;
+            font-size: 0.82rem;
             transition: var(--transition);
             white-space: nowrap;
             cursor: pointer;
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            gap: 6px;
+            gap: 5px;
         }}
 
         .btn-outline:hover {{
@@ -1358,25 +3559,25 @@ def render_layout(
         }}
 
         .btn-primary {{
-            padding: 8px 15px;
+            padding: 8px 14px;
             border-radius: 12px;
             border: none;
             background: linear-gradient(135deg, #CE1126, #FF2A44);
             color: #FFFFFF;
             font-weight: 800;
-            font-size: 0.84rem;
+            font-size: 0.82rem;
             cursor: pointer;
             box-shadow: 0 8px 22px rgba(206, 17, 38, 0.36);
             transition: var(--transition);
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            gap: 6px;
+            gap: 5px;
             white-space: nowrap;
         }}
 
         .btn-primary:hover {{
-            transform: translateY(-2px) scale(1.025);
+            transform: translateY(-2px) scale(1.02);
             box-shadow: 0 12px 26px rgba(255, 42, 68, 0.48);
         }}
 
@@ -1402,11 +3603,6 @@ def render_layout(
             gap: 28px;
             align-items: center;
             transition: var(--transition);
-        }}
-
-        .hero-box:hover {{
-            box-shadow: 0 22px 48px rgba(206, 17, 38, 0.22);
-            transform: translateY(-2px);
         }}
 
         .hero-badge {{
@@ -1610,7 +3806,6 @@ def render_layout(
         .strip-arrow:hover {{
             border-color: var(--bh-red-bright);
             background: var(--bg-card-hover);
-            transform: translateY(-2px) scale(1.06);
         }}
 
         .stores-strip {{
@@ -1631,15 +3826,6 @@ def render_layout(
 
         .stores-strip:active {{
             cursor: grabbing;
-        }}
-
-        .stores-strip::-webkit-scrollbar {{
-            height: 7px;
-        }}
-
-        .stores-strip::-webkit-scrollbar-thumb {{
-            background: rgba(255, 42, 68, 0.45);
-            border-radius: 999px;
         }}
 
         .stores-grid {{
@@ -1694,11 +3880,6 @@ def render_layout(
             background: #FFFFFF;
             border: 2px solid rgba(255, 255, 255, 0.14);
             box-shadow: 0 8px 18px rgba(0, 0, 0, 0.25);
-            transition: var(--transition);
-        }}
-
-        .store-card:hover .store-icon-box {{
-            transform: scale(1.08) rotate(-2deg);
         }}
 
         .store-logo-img {{
@@ -1750,19 +3931,6 @@ def render_layout(
             scrollbar-color: rgba(255, 42, 68, 0.45) transparent;
         }}
 
-        .cats-strip:active {{
-            cursor: grabbing;
-        }}
-
-        .cats-strip::-webkit-scrollbar {{
-            height: 7px;
-        }}
-
-        .cats-strip::-webkit-scrollbar-thumb {{
-            background: rgba(255, 42, 68, 0.45);
-            border-radius: 999px;
-        }}
-
         .categories-grid {{
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
@@ -1797,7 +3965,6 @@ def render_layout(
             border-color: var(--bh-red-bright);
             background: var(--bg-card-hover);
             transform: translateY(-5px) scale(1.02);
-            box-shadow: 0 16px 30px rgba(255, 42, 68, 0.2);
         }}
 
         .cat-badge-icon {{
@@ -1811,23 +3978,11 @@ def render_layout(
             justify-content: center;
             font-size: 1.25rem;
             flex-shrink: 0;
-            transition: var(--transition);
-        }}
-
-        .cat-card:hover .cat-badge-icon {{
-            transform: scale(1.12) rotate(6deg);
-            background: linear-gradient(135deg, #CE1126, #FF2A44);
-            color: #FFFFFF;
         }}
 
         .cat-arrow {{
             font-weight: 900;
             color: var(--bh-red-bright);
-            transition: var(--transition);
-        }}
-
-        .cat-card:hover .cat-arrow {{
-            transform: translateX(-4px);
         }}
 
         .directory-search-box {{
@@ -1841,12 +3996,6 @@ def render_layout(
             align-items: center;
             gap: 10px;
             box-shadow: var(--shadow-card);
-            transition: var(--transition);
-        }}
-
-        .directory-search-box:focus-within {{
-            border-color: var(--bh-red-bright);
-            box-shadow: 0 0 0 4px var(--bh-red-soft);
         }}
 
         .directory-search-box input {{
@@ -1858,10 +4007,6 @@ def render_layout(
             border-radius: 12px;
             font-size: 0.92rem;
             outline: none;
-        }}
-
-        .directory-search-box input:focus {{
-            border-color: var(--bh-red-bright);
         }}
 
         .products-grid {{
@@ -1938,7 +4083,6 @@ def render_layout(
             font-size: 0.74rem;
             padding: 3px 9px;
             border-radius: 8px;
-            box-shadow: 0 4px 10px rgba(245, 158, 11, 0.35);
             width: fit-content;
         }}
 
@@ -1947,6 +4091,26 @@ def render_layout(
             color: #FFFFFF;
             font-weight: 800;
             font-size: 0.74rem;
+            padding: 3px 9px;
+            border-radius: 8px;
+            width: fit-content;
+        }}
+
+        .badge-used {{
+            background: linear-gradient(135deg, #0284C7, #38BDF8);
+            color: #FFFFFF;
+            font-weight: 800;
+            font-size: 0.74rem;
+            padding: 3px 9px;
+            border-radius: 8px;
+            width: fit-content;
+        }}
+
+        .badge-oos {{
+            background: #64748B;
+            color: #FFFFFF;
+            font-weight: 800;
+            font-size: 0.72rem;
             padding: 3px 9px;
             border-radius: 8px;
             width: fit-content;
@@ -1995,6 +4159,7 @@ def render_layout(
             align-items: baseline;
             gap: 8px;
             margin-top: auto;
+            flex-wrap: wrap;
         }}
 
         .price-now {{
@@ -2007,6 +4172,16 @@ def render_layout(
             font-size: 0.85rem;
             color: var(--text-muted);
             text-decoration: line-through;
+        }}
+
+        .vs-avg-pill {{
+            font-size: 0.72rem;
+            font-weight: 800;
+            color: #10B981;
+            background: rgba(16, 185, 129, 0.14);
+            border: 1px solid rgba(16, 185, 129, 0.3);
+            padding: 2px 8px;
+            border-radius: 999px;
         }}
 
         .history-mini {{
@@ -2022,8 +4197,8 @@ def render_layout(
 
         .card-actions {{
             display: grid;
-            grid-template-columns: 1fr auto auto;
-            gap: 6px;
+            grid-template-columns: 1fr auto auto auto;
+            gap: 5px;
         }}
 
         .btn-buy {{
@@ -2046,7 +4221,7 @@ def render_layout(
             background: var(--bg-input);
             border: 1px solid var(--border-color);
             color: var(--text-primary);
-            padding: 9px 10px;
+            padding: 9px 9px;
             border-radius: 10px;
             font-weight: 700;
             font-size: 0.8rem;
@@ -2056,7 +4231,7 @@ def render_layout(
 
         .btn-hist:hover {{
             border-color: var(--bh-red-bright);
-            transform: translateY(-2px) scale(1.04);
+            transform: translateY(-2px);
         }}
 
         .btn-save.saved {{
@@ -2092,13 +4267,6 @@ def render_layout(
             gap: 14px;
             box-shadow: var(--shadow-card);
             transition: var(--transition);
-            animation: fadeUp 0.35s ease;
-        }}
-
-        .wishlist-card:hover {{
-            transform: translateY(-6px) scale(1.015);
-            border-color: var(--bh-red-bright);
-            box-shadow: 0 20px 36px rgba(255, 42, 68, 0.2);
         }}
 
         .wishlist-top-row {{
@@ -2132,10 +4300,10 @@ def render_layout(
             border: 1px solid var(--border-color);
             border-radius: 18px;
             padding: 16px;
-            margin-bottom: 22px;
+            margin-bottom: 16px;
             display: flex;
             flex-wrap: wrap;
-            gap: 12px;
+            gap: 10px;
             align-items: center;
             box-shadow: var(--shadow-card);
         }}
@@ -2144,9 +4312,9 @@ def render_layout(
             background: var(--bg-input);
             border: 1px solid var(--border-color);
             color: var(--text-primary);
-            padding: 9px 14px;
+            padding: 9px 13px;
             border-radius: 11px;
-            font-size: 0.88rem;
+            font-size: 0.86rem;
             outline: none;
             transition: var(--transition);
         }}
@@ -2155,14 +4323,22 @@ def render_layout(
             border-color: var(--bh-red-bright);
         }}
 
+        .quick-chips-bar {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 20px;
+            align-items: center;
+        }}
+
         .chip-toggle {{
-            padding: 9px 14px;
+            padding: 8px 13px;
             border-radius: 11px;
             border: 1px solid var(--border-color);
-            background: var(--bg-input);
+            background: var(--bg-card);
             color: var(--text-secondary);
             font-weight: 700;
-            font-size: 0.86rem;
+            font-size: 0.83rem;
             cursor: pointer;
             transition: var(--transition);
         }}
@@ -2170,6 +4346,7 @@ def render_layout(
         .chip-toggle:hover {{
             transform: translateY(-2px);
             border-color: var(--bh-red-bright);
+            color: var(--text-primary);
         }}
 
         .chip-toggle.active {{
@@ -2188,12 +4365,6 @@ def render_layout(
             flex-direction: column;
             gap: 14px;
             box-shadow: var(--shadow-card);
-            transition: var(--transition);
-        }}
-
-        .coupon-card:hover {{
-            transform: translateY(-4px);
-            border-color: var(--bh-red-bright);
         }}
 
         .coupon-code-box {{
@@ -2208,21 +4379,32 @@ def render_layout(
             font-weight: 900;
             font-size: 1.1rem;
             color: var(--bh-red-bright);
-            transition: var(--transition);
-        }}
-
-        .coupon-code-box:hover {{
-            transform: scale(1.02);
         }}
 
         .auth-wrap {{
-            max-width: 440px;
+            max-width: 460px;
             margin: 24px auto;
             background: var(--bg-card);
             border: 1px solid var(--border-color);
             border-radius: 22px;
             padding: 30px;
             box-shadow: var(--shadow-card);
+        }}
+
+        .form-card {{
+            max-width: 760px;
+            margin: 0 auto;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 24px;
+            padding: 28px;
+            box-shadow: var(--shadow-card);
+        }}
+
+        .form-grid-2 {{
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 14px;
         }}
 
         .form-group {{
@@ -2237,7 +4419,7 @@ def render_layout(
             color: var(--text-secondary);
         }}
 
-        .form-group input {{
+        .form-group input, .form-group select, .form-group textarea {{
             width: 100%;
             background: var(--bg-input);
             border: 1px solid var(--border-color);
@@ -2245,6 +4427,11 @@ def render_layout(
             padding: 11px 14px;
             border-radius: 12px;
             font-size: 0.92rem;
+            outline: none;
+        }}
+
+        .form-group input:focus, .form-group select:focus, .form-group textarea:focus {{
+            border-color: var(--bh-red-bright);
         }}
 
         .modal-backdrop {{
@@ -2274,6 +4461,21 @@ def render_layout(
             animation: fadeUp 0.25s ease;
         }}
 
+        .toast-bar {{
+            position: fixed;
+            bottom: 22px;
+            right: 22px;
+            z-index: 1200;
+            background: #10B981;
+            color: #FFFFFF;
+            padding: 11px 18px;
+            border-radius: 12px;
+            font-weight: 800;
+            font-size: 0.88rem;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+            display: none;
+        }}
+
         .float-tg {{
             position: fixed;
             bottom: 20px;
@@ -2291,10 +4493,6 @@ def render_layout(
             gap: 8px;
             transition: var(--transition);
             animation: floatSoft 3.2s ease-in-out infinite;
-        }}
-
-        .float-tg:hover {{
-            transform: translateY(-4px) scale(1.04);
         }}
 
         footer {{
@@ -2327,16 +4525,6 @@ def render_layout(
             color: var(--text-secondary);
         }}
 
-        .footer-col ul a {{
-            transition: var(--transition);
-            display: inline-block;
-        }}
-
-        .footer-col ul a:hover {{
-            color: var(--bh-red-bright);
-            transform: translateX(-3px);
-        }}
-
         .footer-bottom {{
             border-top: 1px solid var(--border-color);
             padding-top: 16px;
@@ -2357,7 +4545,16 @@ def render_layout(
             }}
         }}
 
-        @media (max-width: 600px) {{
+        @media (max-width: 640px) {{
+            .form-grid-2 {{
+                grid-template-columns: 1fr;
+            }}
+            .float-tg {{
+                bottom: 14px;
+                left: 12px;
+                padding: 9px 12px;
+                font-size: 0.78rem;
+            }}
             .container {{
                 padding: 0 10px;
             }}
@@ -2375,30 +4572,12 @@ def render_layout(
             .brand-sub {{
                 display: none;
             }}
-            .seeda-animated-orb {{
-                width: 72px;
-                height: 72px;
-            }}
-            .seeda-orb-img {{
-                width: 56px;
-                height: 56px;
-            }}
-            .seeda-orb-svg {{
-                width: 54px;
-                height: 54px;
-            }}
             .nav-actions {{
                 gap: 5px;
             }}
-            .theme-btn {{
-                width: 30px;
-                height: 30px;
-                font-size: 0.85rem;
-                border-radius: 8px;
-            }}
             .btn-outline, .btn-primary {{
-                padding: 6px 10px;
-                font-size: 0.76rem;
+                padding: 6px 9px;
+                font-size: 0.75rem;
                 border-radius: 9px;
             }}
             .nav-search {{
@@ -2406,10 +4585,6 @@ def render_layout(
                 flex: 0 0 100%;
                 max-width: 100%;
                 min-width: 0;
-            }}
-            .nav-search input {{
-                padding: 7px 34px 7px 12px;
-                font-size: 0.82rem;
             }}
             .nav-links {{
                 order: 4;
@@ -2429,64 +4604,17 @@ def render_layout(
                 font-size: 0.8rem;
                 white-space: nowrap;
             }}
-            .store-card {{
-                flex: 0 0 168px;
-                min-width: 168px;
-                padding: 14px 10px;
-            }}
-            .store-icon-box {{
-                width: 56px;
-                height: 56px;
-            }}
-            .cat-card {{
-                flex: 0 0 228px;
-                min-width: 228px;
-                padding: 13px 14px;
-            }}
-            .stores-grid {{
-                grid-template-columns: repeat(2, minmax(0, 1fr));
-                gap: 10px;
-            }}
-            .categories-grid {{
-                grid-template-columns: repeat(2, minmax(0, 1fr));
-                gap: 10px;
-            }}
             .products-grid {{
                 grid-template-columns: repeat(2, minmax(0, 1fr));
                 gap: 10px;
-            }}
-            .deal-card {{
-                border-radius: 15px;
             }}
             .deal-thumb {{
                 height: 142px;
                 padding: 8px;
             }}
-            .badges-top-right {{
-                top: 6px;
-                right: 6px;
-                gap: 3px;
-            }}
-            .badge-disc, .badge-promo, .badge-real {{
-                font-size: 0.64rem;
-                padding: 2px 6px;
-                border-radius: 6px;
-            }}
-            .badge-store {{
-                bottom: 6px;
-                left: 6px;
-                font-size: 0.62rem;
-                padding: 2px 7px;
-            }}
             .deal-body {{
                 padding: 9px;
                 gap: 6px;
-            }}
-            .deal-cat {{
-                font-size: 0.66rem;
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
             }}
             .deal-title {{
                 font-size: 0.8rem;
@@ -2495,9 +4623,6 @@ def render_layout(
             }}
             .price-now {{
                 font-size: 0.96rem;
-            }}
-            .price-old {{
-                font-size: 0.72rem;
             }}
             .history-mini {{
                 flex-direction: column;
@@ -2509,12 +4634,7 @@ def render_layout(
                 grid-template-columns: 1fr auto auto;
                 gap: 4px;
             }}
-            .btn-buy {{
-                padding: 6px 6px;
-                font-size: 0.7rem;
-                border-radius: 8px;
-            }}
-            .btn-hist {{
+            .btn-buy, .btn-hist {{
                 padding: 6px 6px;
                 font-size: 0.68rem;
                 border-radius: 8px;
@@ -2552,6 +4672,8 @@ def render_layout(
             <nav class="nav-links" aria-label="التنقل الرئيسي">
                 <a href="/" class="{nav_cls('home')}">الرئيسية</a>
                 <a href="/deals" class="{nav_cls('deals')}"><span class="live-dot"></span> الحين</a>
+                <a href="/used" class="{nav_cls('used')}">♻️ المستعمل</a>
+                <a href="/targets" class="{nav_cls('targets')}">🎯 استهداف</a>
                 <a href="/categories" class="{nav_cls('categories')}">الأقسام</a>
                 <a href="/coupons" class="{nav_cls('coupons')}">🎟️ كوبونات</a>
                 <a href="/stores" class="{nav_cls('stores')}">المتاجر</a>
@@ -2563,18 +4685,21 @@ def render_layout(
         {body_html}
     </main>
 
+    <div id="seedaToast" class="toast-bar"></div>
+
     <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="float-tg">
         ✈️ قناة صيدة على تيليجرام
     </a>
 
     <div class="modal-backdrop" id="historyModal" onclick="if(event.target===this) closeHistoryModal()">
         <div class="modal-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <h3 id="modalTitle" style="font-size:1.05rem; font-weight:800; line-height:1.4;">تاريخ سعر المنتج</h3>
                 <button onclick="closeHistoryModal()" style="background:none; border:none; color:var(--text-secondary); font-size:1.4rem; cursor:pointer;">✕</button>
             </div>
+            <div id="modalVerdict" style="margin-bottom:12px; font-size:0.86rem; font-weight:800; padding:9px 12px; border-radius:11px; background:var(--bg-input); border:1px solid var(--border-color);"></div>
             <div id="modalStats" style="display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:16px;"></div>
-            <div style="height:260px;">
+            <div style="height:250px;">
                 <canvas id="priceChartCanvas"></canvas>
             </div>
             <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:10px;">
@@ -2592,50 +4717,24 @@ def render_layout(
                         {logo_visual}
                         <div class="brand-text">
                             <div class="brand-title"><span>صيدة</span> 🎯</div>
-                            <div class="brand-sub">لقطات البحرين أول بأول</div>
+                            <div class="brand-sub">لقطات وسوق البحرين أول بأول</div>
                         </div>
                     </div>
                     <p style="font-size:0.85rem; color:var(--text-secondary); line-height:1.7;">
-                        منصتك البحرينية الذكية لمتابعة الأسعار وصيد الخصومات الحقيقية بالدينار البحريني (BHD / د.ب)، مع سجل كامل يوريك تاريخ السعر قبل ما تشتري.
+                        منصتك البحرينية الذكية لمتابعة الأسعار وصيد الخصومات الحقيقية بالدينار البحريني (BHD / د.ب)، بالإضافة لسوق المستعمل الموثق بين أهل البحرين.
                     </p>
                 </div>
 
                 <div class="footer-col">
-                    <h4>المتاجر اللي نراقبها</h4>
+                    <h4>أبرز المتاجر المراقبة</h4>
                     <ul>
-                        <li><a href="/deals?store=noon_bh">🟡 نون البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=namshi_bh">🖤 نمشي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=extra_bh">🔵 إكسترا البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=microless_bh">🟠 ميكروليس البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=alershad_bh">🟤 الإرشاد البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=alnasser_bh">🔴 النصر البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=randb_bh">🖤 آر أند بي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=max_bh">🔴 ماكس البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=splash_bh">🔴 سبلاش البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=ramez_bh">🔴 رامز البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=hypermax_bh">🔴 هايبرماكس البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=ansar_bh">🩷 أنصار جاليري البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=baraka_bh">🟩 البركة للرياضة البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=albayan_bh">🌹 البيان البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=zain_bh">🟣 زين البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=stc_bh">🟪 stc البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=batelco_bh">🔴 باتلكو البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=virgin_bh">🟥 فيرجن ميجاستور البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=jarir_bh">📕 مكتبة جرير البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=sharafdg_bh">🟨 شرف DG البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=ourshopee_bh">🟪 أور شوبي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=advancedpc_bh">🟦 أدفانسد بي سي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=lulu_bh">🟩 لولو هايبرماركت البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=ishop_bh">🛍️ آي شوب البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=aivi_bh">🛍️ أيفي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=soko_bh">🛍️ سوكو البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=talabat_mart_bh">🧡 طلبات مارت البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=flormar_bh">💄 فلورمار البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=ninja_bh">🥷 نينجا البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=asq_bh">🕌 عبد الصمد القرشي البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=almajed4oud_bh">🪵 الماجد للعود البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=bbw_bh">🛁 باث آند بودي وركس البحرين (شغال)</a></li>
-                        <li><a href="/deals?store=miniso_bh">🧸 مينيسو البحرين (شغال)</a></li>
+                        <li><a href="/deals?store=noon_bh">🟡 نون البحرين</a></li>
+                        <li><a href="/deals?store=namshi_bh">🖤 نمشي البحرين</a></li>
+                        <li><a href="/deals?store=extra_bh">🔵 إكسترا البحرين</a></li>
+                        <li><a href="/deals?store=microless_bh">🟠 ميكروليس البحرين</a></li>
+                        <li><a href="/deals?store=lulu_bh">🟩 لولو هايبرماركت البحرين</a></li>
+                        <li><a href="/deals?store=talabat_mart_bh">🧡 طلبات مارت البحرين</a></li>
+                        <li><a href="/stores">🏬 چوف كل المتاجر (33 متجر) ←</a></li>
                     </ul>
                 </div>
 
@@ -2643,8 +4742,9 @@ def render_layout(
                     <h4>روابط سريعة</h4>
                     <ul>
                         <li><a href="/deals?real_only=1">🔥 صيدات حقيقية بس</a></li>
-                        <li><a href="/deals?sort=discount">📉 أعلى خصم</a></li>
-                        <li><a href="/categories">📂 الأقسام</a></li>
+                        <li><a href="/deals?drop_24h=1">⚡ هبوط آخر 24 ساعة</a></li>
+                        <li><a href="/used">♻️ سوق المستعمل في البحرين</a></li>
+                        <li><a href="/used/new">➕ اعرض غرضك المستعمل للبيع</a></li>
                         <li><a href="/coupons">🎟️ كوبونات الخصم</a></li>
                         <li><a href="{TELEGRAM_CHANNEL_URL}" target="_blank">✈️ قناة التيليجرام</a></li>
                     </ul>
@@ -2653,7 +4753,7 @@ def render_layout(
                 <div class="footer-col">
                     <h4>🛡️ تنويه مهم</h4>
                     <p style="font-size:0.82rem; color:var(--text-secondary); line-height:1.7;">
-                        الأسعار وتوفر المنتجات يتحدثون باستمرار، والسعر النهائي هو اللي يطلعلك في صفحة المتجر وقت الدفع. بعض الروابط ممكن تكون روابط عمولة بدون أي زيادة عليك.
+                        الأسعار وتوفر المنتجات يتحدثون باستمرار. في قسم المستعمل، افحص الغرض بنفسك قبل الدفع ولا تحوّل أي مبالغ مسبقة قبل المعاينة.
                     </p>
                 </div>
             </div>
@@ -2665,13 +4765,13 @@ def render_layout(
 
     <script>
         (function() {{
-            const saved = localStorage.getItem('seeda_bh_theme') || localStorage.getItem('mshatshata_theme') || 'dark';
+            const saved = localStorage.getItem('seeda_bh_theme') || 'dark';
             document.documentElement.setAttribute('data-theme', saved);
             const btn = document.getElementById('themeToggleBtn');
             if (btn) btn.textContent = saved === 'dark' ? '☀️' : '🌙';
             const qParam = new URLSearchParams(window.location.search).get('q');
             const gInput = document.getElementById('globalSearchInput');
-            if (qParam && gInput && !gInput.value) gInput.value = qParam;
+            if (qParam && gInput && !gInput.value && window.location.pathname === '/deals') gInput.value = qParam;
         }})();
 
         document.getElementById('themeToggleBtn').addEventListener('click', function() {{
@@ -2681,6 +4781,15 @@ def render_layout(
             localStorage.setItem('seeda_bh_theme', next);
             this.textContent = next === 'dark' ? '☀️' : '🌙';
         }});
+
+        function showToast(msg) {{
+            const t = document.getElementById('seedaToast');
+            if (!t) return;
+            t.textContent = msg;
+            t.style.display = 'block';
+            clearTimeout(window._toastTimer);
+            window._toastTimer = setTimeout(() => {{ t.style.display = 'none'; }}, 2600);
+        }}
 
         function escapeHtml(str) {{
             if (!str) return '';
@@ -2692,71 +4801,50 @@ def render_layout(
         }}
 
         const STORE_VISUALS = {{
-            noon_bh: {{ label: 'نون البحرين', badge: 'noon', logo: '/static/noon_bh.png', bg: '#FACC15', fg: '#111827', border: 'rgba(250, 204, 21, 0.55)' }},
-            namshi_bh: {{ label: 'نمشي البحرين', badge: 'Namshi', logo: '/static/namshi_bh.png', bg: '#111827', fg: '#FFFFFF', border: 'rgba(148, 163, 184, 0.55)' }},
-            extra_bh: {{ label: 'إكسترا البحرين', badge: 'eXtra', logo: '/static/extra_bh.png', bg: '#1D4ED8', fg: '#FFFFFF', border: 'rgba(59, 130, 246, 0.55)' }},
-            microless_bh: {{ label: 'ميكروليس البحرين', badge: 'Microless', logo: '/static/microless_bh.png', bg: '#EA580C', fg: '#FFFFFF', border: 'rgba(249, 115, 22, 0.55)' }},
-            alershad_bh: {{ label: 'الإرشاد البحرين', badge: 'AlErshad', logo: '/static/alershad_bh.png', bg: '#92400E', fg: '#FFFFFF', border: 'rgba(180, 83, 9, 0.55)' }},
-            alnasser_bh: {{ label: 'النصر البحرين', badge: 'AlNasser', logo: '/static/alnasser_bh.png', bg: '#B91C1C', fg: '#FFFFFF', border: 'rgba(220, 38, 38, 0.55)' }},
-            randb_bh: {{ label: 'آر أند بي البحرين', badge: 'R&B', logo: '/static/randb_bh.png', bg: '#111827', fg: '#FFFFFF', border: 'rgba(148, 163, 184, 0.55)' }},
-            max_bh: {{ label: 'ماكس البحرين', badge: 'MAX', logo: '/static/max_bh.png', bg: '#DC2626', fg: '#FFFFFF', border: 'rgba(239, 68, 68, 0.55)' }},
-            splash_bh: {{ label: 'سبلاش البحرين', badge: 'Splash', logo: '/static/splash_bh.png', bg: '#E11D48', fg: '#FFFFFF', border: 'rgba(244, 63, 94, 0.55)' }},
-            ramez_bh: {{ label: 'رامز البحرين', badge: 'Ramez', logo: '/static/ramez_bh.png', bg: '#B91C1C', fg: '#FFFFFF', border: 'rgba(220, 38, 38, 0.55)' }},
-            hypermax_bh: {{ label: 'هايبرماكس البحرين', badge: 'HyperMax', logo: '/static/hypermax_bh.png', bg: '#DC2626', fg: '#FFFFFF', border: 'rgba(239, 68, 68, 0.55)' }},
-            ansar_bh: {{ label: 'أنصار جاليري البحرين', badge: 'Ansar', logo: '/static/ansar_bh.png', bg: '#DB2777', fg: '#FFFFFF', border: 'rgba(236, 72, 153, 0.55)' }},
-            baraka_bh: {{ label: 'البركة للرياضة البحرين', badge: 'Baraka', logo: '/static/albaraka_bh.png', bg: '#0F766E', fg: '#FFFFFF', border: 'rgba(15, 118, 110, 0.55)' }},
-            albayan_bh: {{ label: 'البيان البحرين', badge: 'AlBayan', logo: '/static/Albayan_bh.png', bg: '#991B1B', fg: '#FFFFFF', border: 'rgba(185, 28, 28, 0.55)' }},
-            zain_bh: {{ label: 'زين البحرين', badge: 'zain', logo: '/static/zain_bh.png', bg: '#7E22CE', fg: '#FFFFFF', border: 'rgba(168, 85, 247, 0.55)' }},
-            stc_bh: {{ label: 'stc البحرين', badge: 'stc', logo: '/static/stc_bh.png', bg: '#4F008C', fg: '#FFFFFF', border: 'rgba(192, 38, 211, 0.55)' }},
-            batelco_bh: {{ label: 'باتلكو البحرين', badge: 'Batelco', logo: '/static/batelco_bh.png', bg: '#E11D48', fg: '#FFFFFF', border: 'rgba(225, 29, 72, 0.55)' }},
-            virgin_bh: {{ label: 'فيرجن ميجاستور البحرين', badge: 'Virgin', logo: '/static/virgin_bh.png', bg: '#B91C1C', fg: '#FFFFFF', border: 'rgba(239, 68, 68, 0.55)' }},
-            jarir_bh: {{ label: 'مكتبة جرير البحرين', badge: 'جرير', logo: '/static/jarir_bh.png', bg: '#DC2626', fg: '#FFFFFF', border: 'rgba(220, 38, 38, 0.55)' }},
-            sharafdg_bh: {{ label: 'شرف DG البحرين', badge: 'SDG', logo: '/static/sharafdg_bh.png', bg: '#D97706', fg: '#FFFFFF', border: 'rgba(245, 158, 11, 0.55)' }},
-            sharaf_bh: {{ label: 'شرف DG البحرين', badge: 'SDG', logo: '/static/sharafdg_bh.png', bg: '#D97706', fg: '#FFFFFF', border: 'rgba(245, 158, 11, 0.55)' }},
-            ourshopee_bh: {{ label: 'أور شوبي البحرين', badge: 'OurShopee', logo: '/static/ourshopee_bh.png', bg: '#6D28D9', fg: '#FFFFFF', border: 'rgba(124, 58, 237, 0.55)' }},
-            advancedpc_bh: {{ label: 'أدفانسد بي سي البحرين', badge: 'AdvPC', logo: '/static/advancedpc_bh.png', bg: '#1E40AF', fg: '#FFFFFF', border: 'rgba(37, 99, 235, 0.55)' }},
-            lulu_bh: {{ label: 'لولو هايبرماركت البحرين', badge: 'LuLu', logo: '/static/lulu_bh.png', bg: '#15803D', fg: '#FFFFFF', border: 'rgba(22, 163, 74, 0.55)' }},
-            ishop_bh: {{ label: 'آي شوب البحرين', badge: 'iShop', logo: '/static/ishop_bh.png', bg: '#0F172A', fg: '#FFFFFF', border: 'rgba(56, 189, 248, 0.55)' }},
-            aivi_bh: {{ label: 'أيفي البحرين', badge: 'AIVI', logo: '/static/aivi_bh.png', bg: '#111827', fg: '#FFFFFF', border: 'rgba(255, 42, 68, 0.55)' }},
-            soko_bh: {{ label: 'سوكو البحرين', badge: 'SOKO', logo: '/static/soko_bh.png', bg: '#2563EB', fg: '#FFFFFF', border: 'rgba(56, 189, 248, 0.55)' }},
-            talabat_mart_bh: {{ label: 'طلبات مارت البحرين', badge: 'Mart', logo: '/static/talabat_mart_bh.png', bg: '#FF5A00', fg: '#FFFFFF', border: 'rgba(255, 90, 0, 0.55)' }},
-            flormar_bh: {{ label: 'فلورمار البحرين', badge: 'Flormar', logo: '/static/flormar_bh.png', bg: '#E11D48', fg: '#FFFFFF', border: 'rgba(225, 29, 72, 0.55)' }},
-            ninja_bh: {{ label: 'نينجا البحرين', badge: 'Ninja', logo: '/static/ninja_bh.png', bg: '#7C3AED', fg: '#FFFFFF', border: 'rgba(124, 58, 237, 0.55)' }},
-            asq_bh: {{ label: 'عبد الصمد القرشي البحرين', badge: 'ASQ', logo: '/static/asq_bh.png', bg: '#78350F', fg: '#FFFFFF', border: 'rgba(217, 119, 6, 0.55)' }},
-            almajed4oud_bh: {{ label: 'الماجد للعود البحرين', badge: 'Almajed', logo: '/static/almajed4oud_bh.png', bg: '#7C2D12', fg: '#FFFFFF', border: 'rgba(180, 83, 9, 0.55)' }},
-            bbw_bh: {{ label: 'باث آند بودي وركس البحرين', badge: 'BBW', logo: '/static/bbw_bh.png', bg: '#1D4ED8', fg: '#FFFFFF', border: 'rgba(59, 130, 246, 0.55)' }},
-            miniso_bh: {{ label: 'مينيسو البحرين', badge: 'MINISO', logo: '/static/miniso_bh.png', bg: '#E11D2E', fg: '#FFFFFF', border: 'rgba(225, 29, 46, 0.55)' }}
+            noon_bh: {{ label: 'نون البحرين', badge: 'noon', logo: '/static/noon_bh.png', bg: '#FACC15', fg: '#111827' }},
+            namshi_bh: {{ label: 'نمشي البحرين', badge: 'Namshi', logo: '/static/namshi_bh.png', bg: '#111827', fg: '#FFFFFF' }},
+            extra_bh: {{ label: 'إكسترا البحرين', badge: 'eXtra', logo: '/static/extra_bh.png', bg: '#1D4ED8', fg: '#FFFFFF' }},
+            microless_bh: {{ label: 'ميكروليس البحرين', badge: 'Microless', logo: '/static/microless_bh.png', bg: '#EA580C', fg: '#FFFFFF' }},
+            alershad_bh: {{ label: 'الإرشاد البحرين', badge: 'AlErshad', logo: '/static/alershad_bh.png', bg: '#92400E', fg: '#FFFFFF' }},
+            alnasser_bh: {{ label: 'النصر البحرين', badge: 'AlNasser', logo: '/static/alnasser_bh.png', bg: '#B91C1C', fg: '#FFFFFF' }},
+            randb_bh: {{ label: 'آر أند بي البحرين', badge: 'R&B', logo: '/static/randb_bh.png', bg: '#111827', fg: '#FFFFFF' }},
+            max_bh: {{ label: 'ماكس البحرين', badge: 'MAX', logo: '/static/max_bh.png', bg: '#DC2626', fg: '#FFFFFF' }},
+            splash_bh: {{ label: 'سبلاش البحرين', badge: 'Splash', logo: '/static/splash_bh.png', bg: '#E11D48', fg: '#FFFFFF' }},
+            ramez_bh: {{ label: 'رامز البحرين', badge: 'Ramez', logo: '/static/ramez_bh.png', bg: '#B91C1C', fg: '#FFFFFF' }},
+            hypermax_bh: {{ label: 'هايبرماكس البحرين', badge: 'HyperMax', logo: '/static/hypermax_bh.png', bg: '#DC2626', fg: '#FFFFFF' }},
+            ansar_bh: {{ label: 'أنصار جاليري البحرين', badge: 'Ansar', logo: '/static/ansar_bh.png', bg: '#DB2777', fg: '#FFFFFF' }},
+            baraka_bh: {{ label: 'البركة للرياضة البحرين', badge: 'Baraka', logo: '/static/albaraka_bh.png', bg: '#0F766E', fg: '#FFFFFF' }},
+            albayan_bh: {{ label: 'البيان البحرين', badge: 'AlBayan', logo: '/static/Albayan_bh.png', bg: '#991B1B', fg: '#FFFFFF' }},
+            zain_bh: {{ label: 'زين البحرين', badge: 'zain', logo: '/static/zain_bh.png', bg: '#7E22CE', fg: '#FFFFFF' }},
+            stc_bh: {{ label: 'stc البحرين', badge: 'stc', logo: '/static/stc_bh.png', bg: '#4F008C', fg: '#FFFFFF' }},
+            batelco_bh: {{ label: 'باتلكو البحرين', badge: 'Batelco', logo: '/static/batelco_bh.png', bg: '#E11D48', fg: '#FFFFFF' }},
+            virgin_bh: {{ label: 'فيرجن ميجاستور البحرين', badge: 'Virgin', logo: '/static/virgin_bh.png', bg: '#B91C1C', fg: '#FFFFFF' }},
+            jarir_bh: {{ label: 'مكتبة جرير البحرين', badge: 'جرير', logo: '/static/jarir_bh.png', bg: '#DC2626', fg: '#FFFFFF' }},
+            sharafdg_bh: {{ label: 'شرف DG البحرين', badge: 'SDG', logo: '/static/sharafdg_bh.png', bg: '#D97706', fg: '#FFFFFF' }},
+            sharaf_bh: {{ label: 'شرف DG البحرين', badge: 'SDG', logo: '/static/sharafdg_bh.png', bg: '#D97706', fg: '#FFFFFF' }},
+            ourshopee_bh: {{ label: 'أور شوبي البحرين', badge: 'OurShopee', logo: '/static/ourshopee_bh.png', bg: '#6D28D9', fg: '#FFFFFF' }},
+            advancedpc_bh: {{ label: 'أدفانسد بي سي البحرين', badge: 'AdvPC', logo: '/static/advancedpc_bh.png', bg: '#1E40AF', fg: '#FFFFFF' }},
+            lulu_bh: {{ label: 'لولو هايبرماركت البحرين', badge: 'LuLu', logo: '/static/lulu_bh.png', bg: '#15803D', fg: '#FFFFFF' }},
+            ishop_bh: {{ label: 'آي شوب البحرين', badge: 'iShop', logo: '/static/ishop_bh.png', bg: '#0F172A', fg: '#FFFFFF' }},
+            aivi_bh: {{ label: 'أيفي البحرين', badge: 'AIVI', logo: '/static/aivi_bh.png', bg: '#111827', fg: '#FFFFFF' }},
+            soko_bh: {{ label: 'سوكو البحرين', badge: 'SOKO', logo: '/static/soko_bh.png', bg: '#2563EB', fg: '#FFFFFF' }},
+            talabat_mart_bh: {{ label: 'طلبات مارت البحرين', badge: 'Mart', logo: '/static/talabat_mart_bh.png', bg: '#FF5A00', fg: '#FFFFFF' }},
+            flormar_bh: {{ label: 'فلورمار البحرين', badge: 'Flormar', logo: '/static/flormar_bh.png', bg: '#E11D48', fg: '#FFFFFF' }},
+            ninja_bh: {{ label: 'نينجا البحرين', badge: 'Ninja', logo: '/static/ninja_bh.png', bg: '#7C3AED', fg: '#FFFFFF' }},
+            asq_bh: {{ label: 'عبد الصمد القرشي البحرين', badge: 'ASQ', logo: '/static/asq_bh.png', bg: '#78350F', fg: '#FFFFFF' }},
+            almajed4oud_bh: {{ label: 'الماجد للعود البحرين', badge: 'Almajed', logo: '/static/almajed4oud_bh.png', bg: '#7C2D12', fg: '#FFFFFF' }},
+            bbw_bh: {{ label: 'باث آند بودي وركس البحرين', badge: 'BBW', logo: '/static/bbw_bh.png', bg: '#1D4ED8', fg: '#FFFFFF' }},
+            miniso_bh: {{ label: 'مينيسو البحرين', badge: 'MINISO', logo: '/static/miniso_bh.png', bg: '#E11D2E', fg: '#FFFFFF' }}
         }};
 
         function getStoreLabel(storeKey) {{
             if (STORE_VISUALS[storeKey]) return STORE_VISUALS[storeKey].label;
-            const map = {{
-                ashraf_bh: 'أشرف البحرين',
-                talabat_bh: 'طلبات البحرين'
-            }};
-            return map[storeKey] || 'نون البحرين';
+            return 'نون البحرين';
         }}
 
         function getStoreLogo(storeKey) {{
-            if (STORE_VISUALS[storeKey] && STORE_VISUALS[storeKey].logo) {{
-                return STORE_VISUALS[storeKey].logo;
-            }}
+            if (STORE_VISUALS[storeKey] && STORE_VISUALS[storeKey].logo) return STORE_VISUALS[storeKey].logo;
             return '/favicon.svg';
-        }}
-
-        function renderStoreIconHtml(storeKey) {{
-            const info = STORE_VISUALS[storeKey] || {{ badge: 'BH', logo: '/favicon.svg', bg: '#CE1126', fg: '#FFFFFF' }};
-            return `
-                <div class="store-icon-box">
-                    <img
-                        src="${{escapeHtml(info.logo)}}"
-                        alt="${{escapeHtml(info.badge)}}"
-                        class="store-logo-img"
-                        onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
-                    />
-                    <span class="store-fallback-badge" style="display:none; background:${{info.bg}}; color:${{info.fg}};">${{escapeHtml(info.badge)}}</span>
-                </div>
-            `;
         }}
 
         function scrollHorizontalStrip(containerId, direction) {{
@@ -2769,27 +4857,15 @@ def render_layout(
         function enableDragScroll(containerId) {{
             const el = document.getElementById(containerId);
             if (!el) return;
-            let isDown = false;
-            let startX = 0;
-            let scrollLeft = 0;
-            let moved = false;
-
+            let isDown = false, startX = 0, scrollLeft = 0, moved = false;
             el.addEventListener('mousedown', (e) => {{
                 if (e.button !== 0) return;
-                isDown = true;
-                moved = false;
+                isDown = true; moved = false;
                 startX = e.pageX - el.offsetLeft;
                 scrollLeft = el.scrollLeft;
             }});
-
-            window.addEventListener('mouseup', () => {{
-                isDown = false;
-            }});
-
-            el.addEventListener('mouseleave', () => {{
-                isDown = false;
-            }});
-
+            window.addEventListener('mouseup', () => {{ isDown = false; }});
+            el.addEventListener('mouseleave', () => {{ isDown = false; }});
             el.addEventListener('mousemove', (e) => {{
                 if (!isDown) return;
                 e.preventDefault();
@@ -2798,67 +4874,24 @@ def render_layout(
                 if (Math.abs(walk) > 6) moved = true;
                 el.scrollLeft = scrollLeft - walk;
             }});
-
             el.addEventListener('click', (e) => {{
-                if (moved) {{
-                    e.preventDefault();
-                    e.stopPropagation();
-                    moved = false;
-                }}
+                if (moved) {{ e.preventDefault(); e.stopPropagation(); moved = false; }}
             }}, true);
         }}
 
         function getDecimalsByStore(storeKey) {{
-            return (
-                storeKey === 'extra_bh' ||
-                storeKey === 'microless_bh' ||
-                storeKey === 'alershad_bh' ||
-                storeKey === 'alnasser_bh' ||
-                storeKey === 'randb_bh' ||
-                storeKey === 'max_bh' ||
-                storeKey === 'splash_bh' ||
-                storeKey === 'ramez_bh' ||
-                storeKey === 'hypermax_bh' ||
-                storeKey === 'ansar_bh' ||
-                storeKey === 'baraka_bh' ||
-                storeKey === 'albayan_bh' ||
-                storeKey === 'zain_bh' ||
-                storeKey === 'stc_bh' ||
-                storeKey === 'batelco_bh' ||
-                storeKey === 'sharafdg_bh' ||
-                storeKey === 'sharaf_bh' ||
-                storeKey === 'advancedpc_bh' ||
-                storeKey === 'lulu_bh' ||
-                storeKey === 'ishop_bh' ||
-                storeKey === 'aivi_bh' ||
-                storeKey === 'soko_bh' ||
-                storeKey === 'talabat_mart_bh' ||
-                storeKey === 'flormar_bh' ||
-                storeKey === 'ninja_bh' ||
-                storeKey === 'asq_bh' ||
-                storeKey === 'almajed4oud_bh' ||
-                storeKey === 'bbw_bh' ||
-                storeKey === 'miniso_bh'
-            ) ? 3 : 2;
+            return ['noon_bh', 'namshi_bh', 'virgin_bh', 'jarir_bh', 'ourshopee_bh'].includes(storeKey) ? 2 : 3;
         }}
 
         function fmtPrice(val, storeKey) {{
-            const num = Number(val || 0);
-            return num.toFixed(getDecimalsByStore(storeKey));
+            return Number(val || 0).toFixed(getDecimalsByStore(storeKey));
         }}
 
         function isBannedBannerUrl(u) {{
             if (!u) return true;
             const s = String(u).trim().toLowerCase();
             if (s.startsWith('data:image') || s.includes('blob.core.windows.net')) return true;
-            return (
-                s.includes('مشطشطة') ||
-                s.includes('mshatshata') ||
-                s.includes('banner') ||
-                s.includes('placeholder') ||
-                s.includes('no-image') ||
-                s.includes('default')
-            );
+            return s.includes('banner') || s.includes('placeholder') || s.includes('no-image') || s.includes('default');
         }}
 
         function handleProductImageError(imgEl) {{
@@ -2882,6 +4915,22 @@ def render_layout(
             imgEl.src = '/favicon.svg';
         }}
 
+        async function shareDeal(title, priceStr, storeLabel, url) {{
+            const shareText = `🎯 صيدة في البحرين (${{storeLabel}}):\\n${{title}}\\n💰 السعر: ${{priceStr}} BHD\\n🔗 ${{url}}`;
+            if (navigator.share) {{
+                try {{
+                    await navigator.share({{ title: 'صيدة البحرين', text: shareText, url }});
+                    return;
+                }} catch (e) {{}}
+            }}
+            try {{
+                await navigator.clipboard.writeText(shareText);
+                showToast('✅ تم نسخ تفاصيل الصيدة والرابط للمشاركة!');
+            }} catch (e) {{
+                window.open('https://wa.me/?text=' + encodeURIComponent(shareText), '_blank');
+            }}
+        }}
+
         async function toggleSaveDeal(btn, payload) {{
             try {{
                 const res = await fetch('/api/wishlist/toggle', {{
@@ -2897,33 +4946,40 @@ def render_layout(
                 const data = await res.json();
                 if (data.ok) {{
                     btn.classList.toggle('saved', !!data.saved);
-                    btn.textContent = data.saved ? '⭐ محفوظ' : '☆ احفظه';
+                    btn.textContent = data.saved ? '⭐' : '☆';
+                    showToast(data.saved ? '⭐ انحفظت في المفضلة!' : 'تمت الإزالة من المفضلة');
                 }}
             }} catch (e) {{
                 console.error(e);
             }}
         }}
 
+        function normalizeArabicDigitsJs(str) {{
+            return String(str || '').replace(/[٠-٩۰-۹]/g, ch => {{
+                const code = ch.charCodeAt(0);
+                if (code >= 0x0660 && code <= 0x0669) return String(code - 0x0660);
+                if (code >= 0x06F0 && code <= 0x06F9) return String(code - 0x06F0);
+                return ch;
+            }});
+        }}
+
         function extractPromoFromTitle(rawName) {{
             const name = String(rawName || '').trim();
-            const splitMatch = name.match(/^(.*?)\\s*\\|\\s*🎁\\s*(.+)$/);
-            if (splitMatch) {{
-                return {{ cleanTitle: splitMatch[1].trim(), promoText: splitMatch[2].trim() }};
-            }}
+            const splitMatch = name.match(/^(.*?)\s*\|\s*🎁\s*(.+)$/);
+            if (splitMatch) return {{ cleanTitle: splitMatch[1].trim(), promoText: splitMatch[2].trim() }};
+            const normName = normalizeArabicDigitsJs(name);
             const inlinePatterns = [
-                /(\\d+\\s*\\+\\s*\\d+\\s*مجان[اًا]?)/i,
-                /(\\d+\\s*\\+\\s*\\d+\\s*free)/i,
-                /(اختر\\s*أي\\s*\\d+[^|،]{{2,32}})/i,
-                /(اشترِ?\\s*\\d+[^|،]{{2,32}})/i,
-                /(هدية\\s*مجان[اًا]?[^|،]{{0,22}})/i,
-                /(كاش\\s*باك[^|،]{{0,22}})/i,
-                /(شحن\\s*مجان[اًا]?[^|،]{{0,18}})/i
+                /(اشتري?\s*\d+\s*\+\s*\d+\s*(?:مجان[اًا]?|free)?)/i,
+                /(\d+\s*\+\s*\d+\s*(?:مجان[اًا]?|free)?)/i,
+                /(اختر\s*أي\s*\d+[^|،]{{2,32}})/i,
+                /(اشترِ?\s*\d+[^|،]{{2,32}})/i,
+                /(هدية\s*مجان[اًا]?[^|،]{{0,22}})/i,
+                /(كاش\s*باك[^|،]{{0,22}})/i,
+                /(شحن\s*مجان[اًا]?[^|،]{{0,18}})/i
             ];
             for (const pat of inlinePatterns) {{
-                const m = name.match(pat);
-                if (m) {{
-                    return {{ cleanTitle: name, promoText: m[1].trim() }};
-                }}
+                const m = normName.match(pat);
+                if (m) return {{ cleanTitle: name, promoText: m[1].trim() }};
             }}
             return {{ cleanTitle: name, promoText: '' }};
         }}
@@ -2940,11 +4996,11 @@ def render_layout(
 
             const parsedTitle = extractPromoFromTitle(p.name || '');
             const displayName = parsedTitle.cleanTitle || (p.name || '');
-            const promoOffer = String(p.promo_offer || parsedTitle.promoText || '').trim();
+            const promoOffer = String(p.promo_offer || p.promo_text || parsedTitle.promoText || '').trim();
 
             const rawImg = String(p.image_url || '').trim();
             const isLocalImg = rawImg.startsWith('/static/') && !isBannedBannerUrl(rawImg);
-            const isHttpImg = /^https?:\\/\\//i.test(rawImg) && !isBannedBannerUrl(rawImg);
+            const isHttpImg = /^https?:\/\//i.test(rawImg) && !isBannedBannerUrl(rawImg);
 
             const localSrc = isLocalImg ? rawImg : '';
             const originImg = isHttpImg ? rawImg : '';
@@ -2956,9 +5012,11 @@ def render_layout(
             const initialStep = localSrc ? '0' : (proxyImg ? '1' : (originImg ? '2' : (storeLogo ? '3' : '4')));
 
             const oldHtml = oldStr ? `<span class="price-old">${{oldStr}} ${{unitSuffix}}</span>` : '';
+            const vsAvgHtml = Number(p.vs_avg_pct || 0) >= 8 ? `<span class="vs-avg-pill">أقل من المتوسط ${{p.vs_avg_pct}}%</span>` : '';
             const discHtml = p.discount_pct > 0 ? `<span class="badge-disc">-${{Math.round(p.discount_pct)}}%</span>` : '';
             const promoHtml = promoOffer ? `<span class="badge-promo">🎁 ${{escapeHtml(promoOffer)}}</span>` : '';
             const realHtml = p.is_real_deal ? `<span class="badge-real">🔥 خوش صيدة</span>` : (p.is_lowest_now ? `<span class="badge-real">📉 أرخص سعر</span>` : '');
+            const oosHtml = Number(p.in_stock ?? 1) === 0 ? `<span class="badge-oos">غير متوفر</span>` : '';
             const isSaved = !!p.is_saved;
             const savePayload = JSON.stringify({{
                 deal_key: String(p.sku),
@@ -2966,10 +5024,17 @@ def render_layout(
                 price: `${{currStr}} BHD`,
                 url: p.affiliate_url || p.product_url || ''
             }}).replace(/"/g, '&quot;');
+            const shareArgs = [
+                JSON.stringify(displayName),
+                JSON.stringify(currStr),
+                JSON.stringify(storeLabel),
+                JSON.stringify(p.affiliate_url || p.product_url || '')
+            ].join(',').replace(/"/g, '&quot;');
+
             return `
                 <article class="deal-card">
                     <div class="deal-thumb">
-                        <div class="badges-top-right">${{discHtml}}${{promoHtml}}${{realHtml}}</div>
+                        <div class="badges-top-right">${{discHtml}}${{promoHtml}}${{realHtml}}${{oosHtml}}</div>
                         <span class="badge-store">${{escapeHtml(storeLabel)}}</span>
                         <img src="${{escapeHtml(primaryImg)}}" data-proxy="${{escapeHtml(proxyImg)}}" data-origin="${{escapeHtml(originImg)}}" data-store-logo="${{escapeHtml(storeLogo)}}" data-img-step="${{initialStep}}" alt="${{escapeHtml(displayName)}}" loading="lazy" onerror="handleProductImageError(this)" />
                     </div>
@@ -2979,6 +5044,7 @@ def render_layout(
                         <div class="price-row">
                             <span class="price-now">${{currStr}} BHD</span>
                             ${{oldHtml}}
+                            ${{vsAvgHtml}}
                         </div>
                         <div class="history-mini">
                             <span>الأقل: <b>${{lowStr}} ${{unitSuffix}}</b></span>
@@ -2986,8 +5052,9 @@ def render_layout(
                         </div>
                         <div class="card-actions">
                             <a href="${{escapeHtml(p.affiliate_url)}}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" onclick='toggleSaveDeal(this, ${{savePayload}})' title="احفظه في المفضلة">${{isSaved ? '⭐ محفوظ' : '☆ احفظه'}}</button>
-                            <button type="button" class="btn-hist" onclick="openHistoryModal('${{escapeHtml(p.sku)}}')" title="چوف تاريخ السعر">📊</button>
+                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" onclick='toggleSaveDeal(this, ${{savePayload}})' title="احفظه في المفضلة">${{isSaved ? '⭐' : '☆'}}</button>
+                            <button type="button" class="btn-hist" onclick="openHistoryModal('${{escapeHtml(p.sku)}}')" title="تاريخ السعر">📊</button>
+                            <button type="button" class="btn-hist" onclick='shareDeal(${{shareArgs}})' title="مشاركة العرض">📤</button>
                         </div>
                     </div>
                 </article>
@@ -2999,6 +5066,7 @@ def render_layout(
             const modal = document.getElementById('historyModal');
             modal.classList.add('open');
             document.getElementById('modalTitle').textContent = 'قاعدين نحمّل تاريخ السعر...';
+            document.getElementById('modalVerdict').textContent = '';
             try {{
                 const res = await fetch('/api/history/' + encodeURIComponent(sku));
                 const data = await res.json();
@@ -3006,6 +5074,7 @@ def render_layout(
                 const p = data.product;
                 const storeKey = p.store || (String(p.sku || '').startsWith('ANSAR_') ? 'ansar_bh' : 'noon_bh');
                 document.getElementById('modalTitle').textContent = p.name;
+                document.getElementById('modalVerdict').textContent = p.verdict || '';
                 document.getElementById('modalBuyLink').href = p.affiliate_url;
                 document.getElementById('modalStats').innerHTML = `
                     <div style="background:var(--bg-input); padding:10px; border-radius:12px; text-align:center;">
@@ -3112,21 +5181,21 @@ def page_home(request: Request):
     body = f"""
     <section class="hero-box">
         <div>
-            <div class="hero-badge"><span class="live-dot"></span> صيدة البحرين • متابعة فورية للأسعار</div>
+            <div class="hero-badge"><span class="live-dot"></span> صيدة البحرين • متابعة فورية للأسعار + سوق المستعمل</div>
             <h1 class="hero-title">أقوى صيدات البحرين... <span>أول ما تنزل 🎯</span></h1>
             <p class="hero-desc">
-                نراقب الأسعار بالدينار البحريني (BHD / د.ب) في متاجر البحرين ونوريك تاريخ السعر عشان تعرف إذا الخصم صج يسوى ولا بس حجي.
+                نراقب الأسعار بالدينار البحريني (BHD / د.ب) في متاجر البحرين ونوريك تاريخ السعر عشان تعرف إذا الخصم صج يسوى، وكمان تقدر تبيع وتشتري مستعمل بأمان.
             </p>
             <div class="hero-cta-group">
-                <a href="/deals?real_only=1" class="btn-primary">🔥 چوف الصيدات الحقيقية</a>
-                <a href="/deals" class="btn-outline">⚡ كل العروض الحين</a>
-                <a href="/coupons" class="btn-outline">🎟️ كوبونات الخصم</a>
-                <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="btn-outline">✈️ دش قناة التيليجرام</a>
+                <a href="/deals?real_only=1" class="btn-primary">🔥 الصيدات الحقيقية</a>
+                <a href="/deals?drop_24h=1" class="btn-outline">⚡ هبوط آخر 24 ساعة</a>
+                <a href="/used" class="btn-outline">♻️ سوق المستعمل</a>
+                <a href="/used/new" class="btn-outline">+ اعرض مستعمل للبيع</a>
             </div>
             <div class="hero-stats">
-                <div class="stat-item"><strong id="statTotal">--</strong><span>منتج نراقبه في البحرين</span></div>
+                <div class="stat-item"><strong id="statTotal">--</strong><span id="statTotalSub">منتج متوفر في البحرين</span></div>
                 <div class="stat-item"><strong id="statReal" style="color:var(--bh-green);">--</strong><span>خوش صيدة مؤكدة</span></div>
-                <div class="stat-item"><strong id="statMaxDisc" style="color:var(--bh-red-bright);">--%</strong><span>أكبر خصم مرصود</span></div>
+                <div class="stat-item"><strong id="statUsed" style="color:var(--bh-cyan);">--</strong><span>إعلان مستعمل نشط</span></div>
                 <div class="stat-item"><strong id="statUpdated" style="font-size:1rem;">--</strong><span>آخر تحديث للأسعار</span></div>
             </div>
         </div>
@@ -3142,22 +5211,19 @@ def page_home(request: Request):
                     {orb_logo_html}
                 </a>
             </div>
-            <div class="showcase-top">
-                <span style="font-weight:800; font-size:0.95rem;">📊 شلون نعرف الصيدة الصجية؟</span>
-            </div>
             <div class="showcase-row">
                 <div>
-                    <div style="font-weight:800; font-size:0.9rem;">1. نقارن بأرخص سعر مرصود</div>
-                    <div style="font-size:0.78rem; color:var(--text-secondary);">نشيك تاريخ السعر من قبل لا نرشحلك</div>
+                    <div style="font-weight:800; font-size:0.9rem;">1. نكشف الخصومات الوهمية</div>
+                    <div style="font-size:0.78rem; color:var(--text-secondary);">نقيس السعر الحالي على متوسط وأقل سعر مسجل</div>
                 </div>
                 <span style="color:var(--bh-green); font-weight:900;">✓ مضبوط</span>
             </div>
             <div class="showcase-row">
                 <div>
-                    <div style="font-weight:800; font-size:0.9rem;">2. نكشف الخصومات الوهمية</div>
-                    <div style="font-size:0.78rem; color:var(--text-secondary);">نقيس السعر الحالي على متوسط سعر المنتج</div>
+                    <div style="font-weight:800; font-size:0.9rem;">2. سوق المستعمل المراجع ♻️</div>
+                    <div style="font-size:0.78rem; color:var(--text-secondary);">نقارنلك سعر المستعمل بسعر الجديد في المتاجر</div>
                 </div>
-                <span style="color:var(--bh-red-bright); font-weight:900;">🎯 فلترة ذكية</span>
+                <a href="/used" style="color:var(--bh-cyan); font-weight:800; font-size:0.84rem;">تصفح ↗</a>
             </div>
             <div class="showcase-row">
                 <div>
@@ -3173,7 +5239,7 @@ def page_home(request: Request):
         <div class="sec-head">
             <div>
                 <h2 class="sec-title">🏬 المتاجر في البحرين</h2>
-                <div class="sec-sub">اسحب يمين ويسار في الشريط أو دوس على أي متجر أو افتح صفحة كل المتاجر</div>
+                <div class="sec-sub">اسحب يمين ويسار في الشريط أو افتح صفحة كل المتاجر</div>
             </div>
             <div class="sec-head-actions">
                 <div class="strip-controls">
@@ -3208,10 +5274,13 @@ def page_home(request: Request):
     <section style="margin-bottom: 38px;">
         <div class="sec-head">
             <div>
-                <h2 class="sec-title"><span class="live-dot"></span> صيدات نازلة الحين</h2>
-                <div class="sec-sub">أجدد المنتجات اللي نزلت أسعارها أو عليها خصم يسوى</div>
+                <h2 class="sec-title"><span class="live-dot"></span> أقوى لقطات وهبوط آخر 24 ساعة</h2>
+                <div class="sec-sub">أجدد المنتجات اللي نزلت أسعارها أو عليها خصم حقيقي يسوى</div>
             </div>
-            <a href="/deals" class="btn-primary">چوف الكل ←</a>
+            <div style="display:flex; gap:8px;">
+                <a href="/deals?drop_24h=1" class="btn-outline">⚡ هبوط 24 ساعة</a>
+                <a href="/deals" class="btn-primary">چوف الكل ←</a>
+            </div>
         </div>
         <div class="products-grid" id="homeDealsGrid"></div>
     </section>
@@ -3242,8 +5311,11 @@ def page_home(request: Request):
                 const sumRes = await fetch('/api/summary');
                 const sum = await sumRes.json();
                 document.getElementById('statTotal').textContent = sum.total_active.toLocaleString('ar-BH');
+                if (sum.total_all && sum.total_all > sum.total_active) {
+                    document.getElementById('statTotalSub').textContent = `متوفر (من أصل ${sum.total_all.toLocaleString('ar-BH')})`;
+                }
                 document.getElementById('statReal').textContent = sum.real_deals.toLocaleString('ar-BH');
-                document.getElementById('statMaxDisc').textContent = sum.max_discount + '%';
+                document.getElementById('statUsed').textContent = (sum.used_active_count || 0).toLocaleString('ar-BH');
                 document.getElementById('statUpdated').textContent = sum.last_updated_text;
                 bindStoreMeta(sum);
 
@@ -3286,13 +5358,13 @@ def page_deals(request: Request):
     <div class="sec-head">
         <div>
             <h1 class="sec-title"><span class="live-dot"></span> العروض الحين في البحرين</h1>
-            <div class="sec-sub">دوّر وفلتر على كيفك حسب المتجر والقسم والصيدات الصجية</div>
+            <div class="sec-sub">فلتر حسب المتجر، القسم، ميزانيتك بالدينار البحريني، أو الصيدات الحقيقية</div>
         </div>
         <div id="dealsCountBadge" class="tag-pill">قاعدين نحمّل...</div>
     </div>
 
     <div class="filter-bar">
-        <input type="text" id="filterQ" placeholder="دوّر بالاسم..." style="flex:1; min-width:200px;" />
+        <input type="text" id="filterQ" placeholder="دوّر بالاسم..." style="flex:1; min-width:180px;" />
         <select id="filterStore">
             <option value="">كل المتاجر</option>
             <option value="noon_bh">نون البحرين</option>
@@ -3332,6 +5404,8 @@ def page_deals(request: Request):
         <select id="filterCat">
             <option value="">كل الأقسام</option>
         </select>
+        <input type="number" id="filterMinPrice" placeholder="أقل سعر (BHD)" min="0" step="0.5" style="width:130px;" />
+        <input type="number" id="filterMaxPrice" placeholder="أعلى سعر (BHD)" min="0" step="0.5" style="width:130px;" />
         <select id="filterSort">
             <option value="recent">الأجدد نزولاً</option>
             <option value="real">خوش صيدات أولاً</option>
@@ -3339,8 +5413,17 @@ def page_deals(request: Request):
             <option value="price_asc">السعر: من الأرخص للأغلى</option>
             <option value="price_desc">السعر: من الأغلى للأرخص</option>
         </select>
-        <button type="button" id="toggleRealBtn" class="chip-toggle">🔥 صيدات حقيقية بس</button>
         <button type="button" id="applyBtn" class="btn-primary">طبّق</button>
+    </div>
+
+    <div class="quick-chips-bar">
+        <button type="button" id="toggleRealBtn" class="chip-toggle">🔥 صيدات حقيقية بس</button>
+        <button type="button" id="toggleLowestBtn" class="chip-toggle">📉 وصل لأقل سعر تاريخياً</button>
+        <button type="button" id="toggleDrop24Btn" class="chip-toggle">⚡ هبوط آخر 24 ساعة</button>
+        <button type="button" id="chipDisc50Btn" class="chip-toggle">💥 خصم +50%</button>
+        <button type="button" id="chipUnder10Btn" class="chip-toggle">💰 أقل من 10 د.ب</button>
+        <button type="button" id="toggleOosBtn" class="chip-toggle">📦 شمل غير المتوفر</button>
+        <button type="button" id="resetFiltersBtn" class="chip-toggle" style="color:var(--bh-red-bright);">✕ تصفير الفلاتر</button>
     </div>
 
     <div class="products-grid" id="dealsGrid"></div>
@@ -3351,17 +5434,81 @@ def page_deals(request: Request):
     <script>
         const urlParams = new URLSearchParams(window.location.search);
         let realOnly = urlParams.get('real_only') === '1' ? 1 : 0;
+        let lowestOnly = urlParams.get('lowest_only') === '1' ? 1 : 0;
+        let drop24h = urlParams.get('drop_24h') === '1' ? 1 : 0;
+        let includeOos = urlParams.get('include_oos') === '1' ? 1 : 0;
+        let minDiscount = Number(urlParams.get('min_discount') || 0);
         let currentPage = 1;
         let preferredCat = urlParams.get('category') || '';
 
         document.getElementById('filterQ').value = urlParams.get('q') || '';
         document.getElementById('filterStore').value = urlParams.get('store') || '';
         document.getElementById('filterSort').value = urlParams.get('sort') || 'recent';
-        if (realOnly) document.getElementById('toggleRealBtn').classList.add('active');
+        if (urlParams.get('min_price')) document.getElementById('filterMinPrice').value = urlParams.get('min_price');
+        if (urlParams.get('max_price')) document.getElementById('filterMaxPrice').value = urlParams.get('max_price');
+
+        function syncQuickChipStates() {
+            document.getElementById('toggleRealBtn').classList.toggle('active', realOnly === 1);
+            document.getElementById('toggleLowestBtn').classList.toggle('active', lowestOnly === 1);
+            document.getElementById('toggleDrop24Btn').classList.toggle('active', drop24h === 1);
+            document.getElementById('toggleOosBtn').classList.toggle('active', includeOos === 1);
+            document.getElementById('chipDisc50Btn').classList.toggle('active', minDiscount >= 50);
+            const maxP = Number(document.getElementById('filterMaxPrice').value || 0);
+            document.getElementById('chipUnder10Btn').classList.toggle('active', maxP > 0 && maxP <= 10);
+        }
+        syncQuickChipStates();
 
         document.getElementById('toggleRealBtn').addEventListener('click', function() {
             realOnly = realOnly ? 0 : 1;
-            this.classList.toggle('active', realOnly === 1);
+            syncQuickChipStates();
+            applyFilters(1);
+        });
+
+        document.getElementById('toggleLowestBtn').addEventListener('click', function() {
+            lowestOnly = lowestOnly ? 0 : 1;
+            syncQuickChipStates();
+            applyFilters(1);
+        });
+
+        document.getElementById('toggleDrop24Btn').addEventListener('click', function() {
+            drop24h = drop24h ? 0 : 1;
+            syncQuickChipStates();
+            applyFilters(1);
+        });
+
+        document.getElementById('chipDisc50Btn').addEventListener('click', function() {
+            minDiscount = minDiscount >= 50 ? 0 : 50;
+            syncQuickChipStates();
+            applyFilters(1);
+        });
+
+        document.getElementById('chipUnder10Btn').addEventListener('click', function() {
+            const maxInput = document.getElementById('filterMaxPrice');
+            if (Number(maxInput.value) === 10) {
+                maxInput.value = '';
+            } else {
+                maxInput.value = '10';
+            }
+            syncQuickChipStates();
+            applyFilters(1);
+        });
+
+        document.getElementById('toggleOosBtn').addEventListener('click', async function() {
+            includeOos = includeOos ? 0 : 1;
+            syncQuickChipStates();
+            await initCategoriesFilter(document.getElementById('filterStore').value);
+            applyFilters(1);
+        });
+
+        document.getElementById('resetFiltersBtn').addEventListener('click', async function() {
+            realOnly = 0; lowestOnly = 0; drop24h = 0; includeOos = 0; minDiscount = 0; preferredCat = '';
+            document.getElementById('filterQ').value = '';
+            document.getElementById('filterStore').value = '';
+            document.getElementById('filterMinPrice').value = '';
+            document.getElementById('filterMaxPrice').value = '';
+            document.getElementById('filterSort').value = 'recent';
+            syncQuickChipStates();
+            await initCategoriesFilter('');
             applyFilters(1);
         });
 
@@ -3371,27 +5518,25 @@ def page_deals(request: Request):
             applyFilters(1);
         });
 
-        document.getElementById('filterSort').addEventListener('change', function() {
-            applyFilters(1);
-        });
+        document.getElementById('filterSort').addEventListener('change', () => applyFilters(1));
+        document.getElementById('filterCat').addEventListener('change', () => applyFilters(1));
+        document.getElementById('applyBtn').addEventListener('click', () => { syncQuickChipStates(); applyFilters(1); });
 
-        document.getElementById('filterCat').addEventListener('change', function() {
-            applyFilters(1);
-        });
-
-        document.getElementById('applyBtn').addEventListener('click', function() {
-            applyFilters(1);
-        });
-
-        document.getElementById('filterQ').addEventListener('keydown', function(e) {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                applyFilters(1);
-            }
+        ['filterQ', 'filterMinPrice', 'filterMaxPrice'].forEach(id => {
+            document.getElementById(id).addEventListener('keydown', function(e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    syncQuickChipStates();
+                    applyFilters(1);
+                }
+            });
         });
 
         async function initCategoriesFilter(storeVal = '') {
-            const qs = storeVal ? ('?store=' + encodeURIComponent(storeVal)) : '';
+            const params = new URLSearchParams();
+            if (storeVal) params.set('store', storeVal);
+            if (includeOos) params.set('include_oos', '1');
+            const qs = params.toString() ? ('?' + params.toString()) : '';
             const res = await fetch('/api/summary' + qs);
             const data = await res.json();
             const sel = document.getElementById('filterCat');
@@ -3408,9 +5553,7 @@ def page_deals(request: Request):
                 }
                 sel.appendChild(opt);
             });
-            if (!matched) {
-                sel.value = '';
-            }
+            if (!matched) sel.value = '';
         }
 
         async function applyFilters(page = 1) {
@@ -3419,14 +5562,25 @@ def page_deals(request: Request):
             const store = document.getElementById('filterStore').value;
             const cat = document.getElementById('filterCat').value;
             const sort = document.getElementById('filterSort').value;
+            const minP = document.getElementById('filterMinPrice').value;
+            const maxP = document.getElementById('filterMaxPrice').value;
 
             const qs = new URLSearchParams({
-                q, category: cat, store, sort, real_only: realOnly, page, limit: 24
+                q, category: cat, store, sort,
+                real_only: realOnly,
+                lowest_only: lowestOnly,
+                drop_24h: drop24h,
+                include_oos: includeOos,
+                min_discount: minDiscount,
+                page, limit: 24
             });
+            if (minP !== '') qs.set('min_price', minP);
+            if (maxP !== '') qs.set('max_price', maxP);
+
             const res = await fetch('/api/products?' + qs.toString());
             const data = await res.json();
 
-            document.getElementById('dealsCountBadge').textContent = `${data.total} عرض متوفر`;
+            document.getElementById('dealsCountBadge').textContent = `${data.total.toLocaleString('ar-BH')} عرض`;
             const grid = document.getElementById('dealsGrid');
             if (!data.items.length) {
                 grid.innerHTML = '<p style="color:var(--text-secondary);">ما حصلنا شي يطابق بحثك الحين.</p>';
@@ -3437,13 +5591,9 @@ def page_deals(request: Request):
             const pag = document.getElementById('paginationBox');
             pag.innerHTML = '';
             if (data.pages > 1) {
-                if (page > 1) {
-                    pag.innerHTML += `<button class="btn-outline" onclick="applyFilters(${page - 1})">اللي قبل</button>`;
-                }
+                if (page > 1) pag.innerHTML += `<button class="btn-outline" onclick="applyFilters(${page - 1})">اللي قبل</button>`;
                 pag.innerHTML += `<span style="padding:8px 14px; font-weight:700;">صفحة ${page} من ${data.pages}</span>`;
-                if (page < data.pages) {
-                    pag.innerHTML += `<button class="btn-outline" onclick="applyFilters(${page + 1})">اللي عقبه</button>`;
-                }
+                if (page < data.pages) pag.innerHTML += `<button class="btn-outline" onclick="applyFilters(${page + 1})">اللي عقبه</button>`;
             }
         }
 
@@ -3454,48 +5604,736 @@ def page_deals(request: Request):
     return render_layout("العروض الحين", "deals", body, script, user=user)
 
 
+# ==============================================================================
+# USED MARKETPLACE ROUTES (/used, /used/new, /used/{id}, /my-used)
+# ==============================================================================
+
+@app.get("/used", response_class=HTMLResponse)
+def page_used_market(request: Request):
+    user = get_current_user(request)
+    cat_opts = "".join(f'<option value="{html.escape(c)}">{html.escape(c)}</option>' for c in USED_CATEGORIES)
+    area_opts = "".join(f'<option value="{html.escape(a)}">{html.escape(a)}</option>' for a in BAHRAIN_AREAS)
+    cond_opts = "".join(f'<option value="{html.escape(k)}">{html.escape(v)}</option>' for k, v in USED_CONDITIONS.items())
+
+    body = f"""
+    <section class="hero-box" style="grid-template-columns:1.5fr 1fr; padding:26px 28px; margin-bottom:24px;">
+        <div>
+            <div class="hero-badge">♻️ سوق المستعمل في البحرين • إعلانات مراجعة</div>
+            <h1 class="hero-title" style="font-size:1.85rem;">بيع واشترِ مستعمل في البحرين <span>بثقة 🎯</span></h1>
+            <p class="hero-desc" style="margin-bottom:16px;">
+                أي إعلان مستعمل يمر على مراجعة الإدارة قبل النشر لضمان الجدية، ونقارنلك السعر تلقائياً بسعر الجديد في متاجر البحرين!
+            </p>
+            <div class="hero-cta-group" style="margin-bottom:0;">
+                <a href="/used/new" class="btn-primary">+ اعرض غرضك المستعمل للبيع</a>
+                <a href="/my-used" class="btn-outline">📦 إدارة إعلاناتي</a>
+            </div>
+        </div>
+        <div class="hero-showcase" style="padding:16px;">
+            <div style="font-weight:900; font-size:0.95rem; color:#FBBF24;">🛡️ نصائح أمان قبل الشراء:</div>
+            <div style="font-size:0.82rem; color:var(--text-secondary); line-height:1.65;">
+                • عاين الغرض وجرّبه بنفسك في مكان عام في البحرين.<br/>
+                • لا تحوّل أي عربون أو مبلغ مسبق قبل الاستلام.<br/>
+                • قارن السعر المطلوب بسعر الجديد المعروض داخل صفحة الإعلان.
+            </div>
+        </div>
+    </section>
+
+    <div class="sec-head">
+        <div>
+            <h2 class="sec-title">🛒 أحدث إعلانات المستعمل المعتمدة</h2>
+            <div class="sec-sub">فلتر حسب القسم أو المنطقة في البحرين أو الحالة</div>
+        </div>
+        <div id="usedCountBadge" class="tag-pill">قاعدين نحمّل...</div>
+    </div>
+
+    <div class="filter-bar">
+        <input type="text" id="usedQ" placeholder="ابحث في المستعمل (آيفون، لابتوب، بلايستيشن...)" style="flex:1; min-width:190px;" />
+        <select id="usedCat">
+            <option value="">كل الأقسام</option>
+            {cat_opts}
+        </select>
+        <select id="usedArea">
+            <option value="">كل مناطق البحرين</option>
+            {area_opts}
+        </select>
+        <select id="usedCond">
+            <option value="">كل الحالات</option>
+            {cond_opts}
+        </select>
+        <input type="number" id="usedMinPrice" placeholder="من (BHD)" min="0" step="1" style="width:110px;" />
+        <input type="number" id="usedMaxPrice" placeholder="إلى (BHD)" min="0" step="1" style="width:110px;" />
+        <select id="usedSort">
+            <option value="recent">الأحدث نشراً</option>
+            <option value="price_asc">السعر: الأقل أولاً</option>
+            <option value="price_desc">السعر: الأعلى أولاً</option>
+        </select>
+        <button type="button" id="usedApplyBtn" class="btn-primary">بحث</button>
+    </div>
+
+    <div class="products-grid" id="usedGrid"></div>
+    <div id="usedPaginationBox" style="display:flex; justify-content:center; gap:10px; margin-top:28px;"></div>
+    """
+
+    script = """
+    <script>
+        function renderUsedCard(item) {
+            const negBadge = item.negotiable ? `<span class="badge-real">قابل للتفاوض</span>` : '';
+            const condBadge = `<span class="badge-used">${escapeHtml(item.condition_label)}</span>`;
+            const extraTags = [
+                item.has_box ? '📦 بالكرتون' : '',
+                item.has_warranty ? '🛡️ عليه ضمان' : ''
+            ].filter(Boolean).join(' • ');
+
+            return `
+                <article class="deal-card">
+                    <a href="/used/${item.id}" class="deal-thumb" style="background:var(--bg-input);">
+                        <div class="badges-top-right">${condBadge}${negBadge}</div>
+                        <span class="badge-store">📍 ${escapeHtml(item.area)}</span>
+                        <img src="${escapeHtml(item.cover_image)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='/favicon.svg'" />
+                    </a>
+                    <div class="deal-body">
+                        <div class="deal-cat">${escapeHtml(item.category)} • ${escapeHtml(item.posted_ago)}</div>
+                        <a href="/used/${item.id}"><h3 class="deal-title">${escapeHtml(item.title)}</h3></a>
+                        <div class="price-row">
+                            <span class="price-now">${escapeHtml(item.price_fmt)} BHD</span>
+                        </div>
+                        <div class="history-mini">
+                            <span>البائع: <b>${escapeHtml(item.seller_name || 'مستخدم صيدة')}</b></span>
+                            <span>${escapeHtml(extraTags || 'معاينة في البحرين')}</span>
+                        </div>
+                        <div class="card-actions" style="grid-template-columns: 1fr;">
+                            <a href="/used/${item.id}" class="btn-buy">چوف التفاصيل والتواصل ←</a>
+                        </div>
+                    </div>
+                </article>
+            `;
+        }
+
+        async function loadUsedListings(page = 1) {
+            const qs = new URLSearchParams({
+                q: document.getElementById('usedQ').value,
+                category: document.getElementById('usedCat').value,
+                area: document.getElementById('usedArea').value,
+                condition: document.getElementById('usedCond').value,
+                sort: document.getElementById('usedSort').value,
+                page, limit: 20
+            });
+            const minP = document.getElementById('usedMinPrice').value;
+            const maxP = document.getElementById('usedMaxPrice').value;
+            if (minP !== '') qs.set('min_price', minP);
+            if (maxP !== '') qs.set('max_price', maxP);
+
+            const res = await fetch('/api/used?' + qs.toString());
+            const data = await res.json();
+            document.getElementById('usedCountBadge').textContent = `${data.total.toLocaleString('ar-BH')} إعلان متاح`;
+            const grid = document.getElementById('usedGrid');
+            if (!data.items.length) {
+                grid.innerHTML = `
+                    <div class="wishlist-empty" style="grid-column: 1 / -1;">
+                        <div style="font-size:2.2rem; margin-bottom:8px;">♻️</div>
+                        <h3 style="font-weight:900; margin-bottom:6px;">ما في إعلانات مستعمل تطابق بحثك الحين</h3>
+                        <p style="color:var(--text-secondary); font-size:0.9rem; margin-bottom:16px;">عندك جهاز أو غرض نظيف ما تحتاجه؟ اعرضه الحين ببلاش!</p>
+                        <a href="/used/new" class="btn-primary">+ أضف أول إعلان</a>
+                    </div>
+                `;
+            } else {
+                grid.innerHTML = data.items.map(renderUsedCard).join('');
+            }
+
+            const pag = document.getElementById('usedPaginationBox');
+            pag.innerHTML = '';
+            if (data.pages > 1) {
+                if (page > 1) pag.innerHTML += `<button class="btn-outline" onclick="loadUsedListings(${page - 1})">اللي قبل</button>`;
+                pag.innerHTML += `<span style="padding:8px 14px; font-weight:700;">صفحة ${page} من ${data.pages}</span>`;
+                if (page < data.pages) pag.innerHTML += `<button class="btn-outline" onclick="loadUsedListings(${page + 1})">اللي عقبه</button>`;
+            }
+        }
+
+        document.getElementById('usedApplyBtn').addEventListener('click', () => loadUsedListings(1));
+        ['usedCat', 'usedArea', 'usedCond', 'usedSort'].forEach(id => {
+            document.getElementById(id).addEventListener('change', () => loadUsedListings(1));
+        });
+        document.getElementById('usedQ').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); loadUsedListings(1); }
+        });
+
+        loadUsedListings(1);
+    </script>
+    """
+    return render_layout("سوق المستعمل في البحرين", "used", body, script, user=user)
+
+
+@app.get("/used/new", response_class=HTMLResponse)
+def page_used_new(request: Request, error: str = ""):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        body = """
+        <div class="wishlist-empty">
+            <div style="font-size:2.4rem; margin-bottom:10px;">♻️</div>
+            <h1 style="font-size:1.45rem; font-weight:900; margin-bottom:8px;">سجّل دخولك عشان تنشر إعلان مستعمل</h1>
+            <p style="color:var(--text-secondary); font-size:0.94rem; margin-bottom:20px;">
+                التسجيل يحمي سوق المستعمل في صيدة ويخليك تدير إعلاناتك وتعدل حالتها لـ "تم البيع".
+            </p>
+            <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+                <a href="/login/google?next=%2Fused%2Fnew" class="btn-primary">دخول سريع بقوقل</a>
+                <a href="/login" class="btn-outline">دخول بالإيميل</a>
+            </div>
+        </div>
+        """
+        return render_layout("أضف إعلان مستعمل", "used", body, user=None)
+
+    cat_opts = "".join(f'<option value="{html.escape(c)}">{html.escape(c)}</option>' for c in USED_CATEGORIES)
+    area_opts = "".join(f'<option value="{html.escape(a)}">{html.escape(a)}</option>' for a in BAHRAIN_AREAS)
+    cond_opts = "".join(f'<option value="{html.escape(k)}">{html.escape(v)}</option>' for k, v in USED_CONDITIONS.items())
+    err_html = (
+        f'<div style="background:rgba(239,68,68,0.14);border:1px solid #EF4444;color:#FCA5A5;padding:11px 14px;border-radius:12px;margin-bottom:16px;font-weight:700;">{html.escape(error)}</div>'
+        if error
+        else ""
+    )
+
+    body = f"""
+    <div class="form-card">
+        <div class="hero-badge" style="margin-bottom:10px;">♻️ سوق المستعمل • مراجعة الأدمن</div>
+        <h1 style="font-size:1.55rem; font-weight:900; margin-bottom:6px;">اعرض غرضك المستعمل للبيع في البحرين</h1>
+        <p style="font-size:0.88rem; color:var(--text-secondary); margin-bottom:20px;">
+            بعد الإرسال، إعلانك بيوصل للأدمن للمراجعة السريعة وبيظهر للكل في قسم المستعمل فور الموافقة عليه.
+        </p>
+        {err_html}
+        <form action="/used/new" method="post" enctype="multipart/form-data">
+            <div class="form-group">
+                <label>عنوان الإعلان *</label>
+                <input type="text" name="title" required maxlength="140" placeholder="مثال: آيفون 15 برو ماكس 256 جيجا تيتانيوم طبيعي نظيف جداً" />
+            </div>
+
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label>القسم *</label>
+                    <select name="category" required>{cat_opts}</select>
+                </div>
+                <div class="form-group">
+                    <label>حالة الغرض *</label>
+                    <select name="condition" required>{cond_opts}</select>
+                </div>
+            </div>
+
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label>السعر المطلوب بالدينار البحريني (BHD) *</label>
+                    <input type="number" name="price" required min="0.5" step="0.1" placeholder="مثال: 265" />
+                </div>
+                <div class="form-group">
+                    <label>المنطقة في البحرين *</label>
+                    <select name="area" required>{area_opts}</select>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label>الوصف والتفاصيل *</label>
+                <textarea name="description" rows="4" required maxlength="2000" placeholder="اذكر مدة الاستخدام، نسبة البطارية إن وجدت، الملحقات، وأي ملاحظات بكل صراحة..."></textarea>
+            </div>
+
+            <div style="display:flex; gap:18px; flex-wrap:wrap; margin-bottom:16px; background:var(--bg-input); padding:12px 14px; border-radius:12px; border:1px solid var(--border-color);">
+                <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer; font-weight:700; font-size:0.86rem;">
+                    <input type="checkbox" name="negotiable" value="1" checked /> السعر قابل للتفاوض
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer; font-weight:700; font-size:0.86rem;">
+                    <input type="checkbox" name="has_box" value="1" /> معه الكرتون الأصلي
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer; font-weight:700; font-size:0.86rem;">
+                    <input type="checkbox" name="has_warranty" value="1" /> عليه ضمان ساري
+                </label>
+            </div>
+
+            <div class="form-grid-2">
+                <div class="form-group">
+                    <label>رقم الواتساب للتواصل (البحرين) *</label>
+                    <input type="text" name="whatsapp" required placeholder="مثال: 33123456 أو +97333123456" />
+                </div>
+                <div class="form-group">
+                    <label>يوزر تيليجرام (اختياري)</label>
+                    <input type="text" name="telegram" placeholder="مثال: @username" />
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label>صور الغرض الحقيقية (لحد 4 صور — بصيغة JPG/PNG/WEBP)</label>
+                <input type="file" name="photos" accept="image/*" multiple />
+            </div>
+
+            <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:20px;">
+                <a href="/used" class="btn-outline">إلغاء</a>
+                <button type="submit" class="btn-primary" style="padding:11px 22px; font-size:0.95rem;">إرسال الإعلان للمراجعة 🚀</button>
+            </div>
+        </form>
+    </div>
+    """
+    return render_layout("أضف إعلان مستعمل", "used", body, user=user)
+
+
+@app.post("/used/new")
+async def post_used_new(
+    request: Request,
+    title: str = Form(...),
+    category: str = Form(...),
+    condition: str = Form("good"),
+    price: float = Form(...),
+    area: str = Form(...),
+    description: str = Form(...),
+    negotiable: Optional[str] = Form(None),
+    has_box: Optional[str] = Form(None),
+    has_warranty: Optional[str] = Form(None),
+    whatsapp: str = Form(""),
+    telegram: str = Form(""),
+    photos: list[UploadFile] = File(default=[]),
+):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return RedirectResponse("/login/google?next=%2Fused%2Fnew", status_code=303)
+
+    clean_title = title.strip()
+    clean_desc = description.strip()
+    clean_wa = _clean_bh_phone(whatsapp)
+    clean_tg = telegram.strip().lstrip("@")
+
+    if len(clean_title) < 4 or price <= 0:
+        return RedirectResponse("/used/new?error=" + quote("تأكد من كتابة عنوان واضح وسعر صحيح بالدينار البحريني."), status_code=303)
+    if not clean_wa and not clean_tg:
+        return RedirectResponse("/used/new?error=" + quote("لازم تحط رقم واتساب بحريني صحيح أو حساب تيليجرام للتواصل."), status_code=303)
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "SELECT COUNT(*) AS cnt FROM used_listings WHERE user_id = ? AND status IN ('pending', 'approved') AND COALESCE(is_sold, 0) = 0"),
+            (int(user["id"]),),
+        )
+        active_cnt = int(_row_to_dict(cur.fetchone()).get("cnt") or 0)
+        if active_cnt >= 6:
+            return RedirectResponse("/used/new?error=" + quote("وصلت للحد الأقصى (6 إعلانات نشطة أو قيد المراجعة)."), status_code=303)
+
+        saved_paths: list[str] = []
+        for up in (photos or [])[:4]:
+            saved_url = _save_uploaded_used_image(up)
+            if saved_url:
+                saved_paths.append(saved_url)
+
+        now = time.time()
+        cur.execute(
+            _sql(
+                conn,
+                """
+                INSERT INTO used_listings (
+                    user_id, seller_name, seller_email, title, description, category,
+                    condition, area, price, negotiable, has_box, has_warranty,
+                    whatsapp, telegram, images_json, status, is_sold, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                """,
+            ),
+            (
+                int(user["id"]),
+                str(user.get("name") or "مستخدم صيدة"),
+                str(user.get("email") or ""),
+                clean_title,
+                clean_desc,
+                category.strip() if category.strip() in USED_CATEGORIES else "أخرى",
+                condition.strip() if condition.strip() in USED_CONDITIONS else "good",
+                area.strip() if area.strip() in BAHRAIN_AREAS else "المنامة",
+                round(float(price), 3),
+                1 if negotiable else 0,
+                1 if has_box else 0,
+                1 if has_warranty else 0,
+                clean_wa,
+                clean_tg,
+                json.dumps(saved_paths, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        cur.execute(_sql(conn, "SELECT MAX(id) AS new_id FROM used_listings WHERE user_id = ?"), (int(user["id"]),))
+        new_id = int(_row_to_dict(cur.fetchone()).get("new_id") or 0)
+    finally:
+        conn.close()
+
+    if new_id > 0:
+        notify_admin_new_used_listing(new_id, {
+            "title": clean_title,
+            "description": clean_desc,
+            "category": category,
+            "area": area,
+            "price": price,
+            "seller_name": user.get("name") or "مستخدم صيدة",
+            "whatsapp": clean_wa,
+            "telegram": clean_tg,
+        })
+
+    return RedirectResponse("/my-used?submitted=1", status_code=303)
+
+
+@app.get("/my-used", response_class=HTMLResponse)
+def page_my_used(request: Request, submitted: int = 0):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        return RedirectResponse("/login/google?next=%2Fmy-used", status_code=303)
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            _sql(conn, "SELECT * FROM used_listings WHERE user_id = ? ORDER BY created_at DESC"),
+            (int(user["id"]),),
+        )
+        rows = [_row_to_dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    banner_ok = (
+        '<div style="background:rgba(16,185,129,0.16); border:1px solid #10B981; color:#10B981; padding:14px 18px; border-radius:16px; margin-bottom:20px; font-weight:800;">✅ تم استلام إعلانك بنجاح! وهو الحين قيد مراجعة الأدمن، وبيظهر للكل أول ما يتم اعتماده.</div>'
+        if submitted == 1
+        else ""
+    )
+
+    if not rows:
+        cards_html = """
+        <div class="wishlist-empty" style="grid-column: 1 / -1;">
+            <div style="font-size:2.3rem; margin-bottom:10px;">📦</div>
+            <h2 style="font-size:1.25rem; font-weight:900; margin-bottom:8px;">ما عندك إعلانات مستعمل حالياً</h2>
+            <p style="color:var(--text-secondary); font-size:0.9rem; margin-bottom:18px;">اعرض أغراضك النظيفة في البحرين ووصل للمشترين بسهولة.</p>
+            <a href="/used/new" class="btn-primary">+ أضف إعلان مستعمل</a>
+        </div>
+        """
+    else:
+        status_map = {
+            "pending": ("⏳ قيد المراجعة", "badge-promo"),
+            "approved": ("🟢 معتمد ومنشور", "badge-real"),
+            "rejected": ("🔴 مرفوض", "badge-disc"),
+        }
+        parts = []
+        for r in rows:
+            imgs = _parse_images_json(r.get("images_json"))
+            cover = imgs[0] if imgs else "/favicon.svg"
+            st_raw = str(r.get("status") or "pending")
+            st_label, st_cls = status_map.get(st_raw, ("⏳ قيد المراجعة", "badge-promo"))
+            sold_badge = '<span class="badge-oos">تم البيع</span>' if int(r.get("is_sold") or 0) == 1 else ""
+            note_html = (
+                f'<div style="font-size:0.78rem; color:#FCA5A5; background:rgba(239,68,68,0.12); padding:7px 10px; border-radius:9px;">سبب الرفض: {html.escape(str(r.get("admin_note") or ""))}</div>'
+                if st_raw == "rejected" and r.get("admin_note")
+                else ""
+            )
+            p_fmt = f"{float(r.get('price') or 0):.3f}".rstrip("0").rstrip(".")
+            if "." not in p_fmt:
+                p_fmt += ".00"
+            lid = int(r["id"])
+            parts.append(f"""
+                <article class="wishlist-card">
+                    <div style="display:flex; gap:12px; align-items:center;">
+                        <img src="{html.escape(cover)}" style="width:74px; height:74px; object-fit:cover; border-radius:12px; background:#fff; flex-shrink:0;" onerror="this.src='/favicon.svg'" />
+                        <div style="min-width:0; flex:1;">
+                            <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:5px;">
+                                <span class="{st_cls}">{st_label}</span>
+                                {sold_badge}
+                            </div>
+                            <h3 style="font-size:0.98rem; font-weight:800; line-height:1.35;">{html.escape(str(r.get("title") or ""))}</h3>
+                            <div style="font-size:0.8rem; color:var(--text-secondary); margin-top:3px;">📍 {html.escape(str(r.get("area") or ""))} • <strong style="color:var(--bh-red-bright);">{p_fmt} BHD</strong></div>
+                        </div>
+                    </div>
+                    {note_html}
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <a href="/used/{lid}" class="btn-outline">معاينة الإعلان</a>
+                        <button type="button" class="btn-outline" onclick="markSold({lid})">✓ تم البيع</button>
+                        <button type="button" class="btn-outline" style="color:#F87171;" onclick="deleteUsed({lid})">حذف</button>
+                    </div>
+                </article>
+            """)
+        cards_html = "".join(parts)
+
+    body = f"""
+    <section class="wishlist-banner">
+        <div>
+            <div class="hero-badge" style="margin-bottom:8px;">📦 لوحة إعلاناتي في سوق المستعمل</div>
+            <h1 class="sec-title" style="font-size:1.5rem;">إدارة إعلاناتك المستعملة</h1>
+            <div class="sec-sub">تابع حالة المراجعة، علّم الغرض كـ "تم البيع"، أو احذف الإعلان في أي وقت.</div>
+        </div>
+        <a href="/used/new" class="btn-primary">+ إعلان مستعمل جديد</a>
+    </section>
+    {banner_ok}
+    <div class="products-grid" style="grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));">
+        {cards_html}
+    </div>
+    """
+
+    script = """
+    <script>
+        async function markSold(id) {
+            const res = await fetch('/api/used/' + id + '/mark-sold', { method: 'POST' });
+            const d = await res.json();
+            if (d.ok) { showToast('✅ تم تحديث حالة الإعلان إلى تم البيع'); location.reload(); }
+        }
+        async function deleteUsed(id) {
+            if (!confirm('متأكد تبي تحذف هالإعلان نهائياً؟')) return;
+            const res = await fetch('/api/used/' + id + '/delete', { method: 'POST' });
+            const d = await res.json();
+            if (d.ok) { showToast('تم حذف الإعلان'); location.reload(); }
+        }
+    </script>
+    """
+    return render_layout("إعلاناتي المستعملة", "used", body, script, user=user)
+
+
+@app.get("/used/{listing_id}", response_class=HTMLResponse)
+def page_used_detail(listing_id: int, request: Request):
+    user = get_current_user(request)
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(_sql(conn, "SELECT * FROM used_listings WHERE id = ?"), (int(listing_id),))
+        row = _row_to_dict(cur.fetchone())
+    finally:
+        conn.close()
+
+    if not row:
+        body = '<div class="wishlist-empty"><h1>هالإعلان مو موجود</h1><a href="/used" class="btn-primary" style="margin-top:14px;">ارجع لسوق المستعمل</a></div>'
+        return render_layout("إعلان غير موجود", "used", body, user=user)
+
+    st_status = str(row.get("status") or "pending")
+    is_owner = bool(user and user.get("id") and int(user["id"]) == int(row.get("user_id") or 0))
+    if st_status != "approved" and not is_owner:
+        body = '<div class="wishlist-empty"><h1>هالإعلان قيد المراجعة حالياً</h1><a href="/used" class="btn-primary" style="margin-top:14px;">تصفح الإعلانات المعتمدة</a></div>'
+        return render_layout("إعلان قيد المراجعة", "used", body, user=user)
+
+    imgs = _parse_images_json(row.get("images_json"))
+    main_img = imgs[0] if imgs else "/favicon.svg"
+    thumbs_html = "".join(
+        f'<img src="{html.escape(im)}" onclick="document.getElementById(\'mainUsedImg\').src=this.src" style="width:68px;height:68px;object-fit:cover;border-radius:10px;cursor:pointer;border:2px solid var(--border-color);background:#fff;" onerror="this.src=\'/favicon.svg\'" />'
+        for im in imgs
+    )
+
+    p_fmt = f"{float(row.get('price') or 0):.3f}".rstrip("0").rstrip(".")
+    if "." not in p_fmt:
+        p_fmt += ".00"
+    cond_lbl = USED_CONDITIONS.get(str(row.get("condition") or "good"), "مستعمل")
+
+    wa_clean = _clean_bh_phone(str(row.get("whatsapp") or ""))
+    tg_clean = str(row.get("telegram") or "").strip().lstrip("@")
+    wa_msg = quote(f"مرحباً، شفت إعلانك في صيدة البحرين: {row.get('title')} ({p_fmt} BHD)")
+    wa_btn = f'<a href="https://wa.me/{wa_clean}?text={wa_msg}" target="_blank" rel="noopener" class="btn-primary" style="background:linear-gradient(135deg,#059669,#10B981);">💬 تواصل واتساب</a>' if wa_clean else ""
+    tg_btn = f'<a href="https://t.me/{html.escape(tg_clean)}" target="_blank" rel="noopener" class="btn-outline">✈️ تيليجرام</a>' if tg_clean else ""
+
+    matches = _find_matching_new_products(str(row.get("title") or ""), limit=3)
+    if matches:
+        cmp_rows = "".join(
+            f"""
+            <div class="showcase-row">
+                <div>
+                    <div style="font-weight:800; font-size:0.86rem;">{html.escape(str(m.get("name") or "")[:75])}</div>
+                    <div style="font-size:0.75rem; color:var(--text-secondary);">المتجر: {html.escape(str(m.get("store_label") or ""))}</div>
+                </div>
+                <div style="text-align:left;">
+                    <div style="font-weight:900; color:var(--bh-green); font-size:0.95rem;">{m["price_fmt"]} BHD</div>
+                    <a href="{html.escape(m["affiliate_url"])}" target="_blank" rel="noopener" style="font-size:0.76rem; color:var(--bh-cyan); font-weight:800;">سعر الجديد ↗</a>
+                </div>
+            </div>
+            """
+            for m in matches
+        )
+        compare_box_html = f"""
+        <div class="hero-showcase" style="margin-top:18px;">
+            <div style="font-weight:900; font-size:0.98rem;">📊 مقارنة سريعة بسعر الجديد في المتاجر</div>
+            <div style="font-size:0.8rem; color:var(--text-secondary);">سعر المستعمل المعروض: <b>{p_fmt} BHD</b> — قارنه بأسعار الجديد المتوفرة حالياً:</div>
+            {cmp_rows}
+        </div>
+        """
+    else:
+        compare_box_html = ""
+
+    sold_banner = '<div style="background:rgba(100,116,139,0.2);border:1px solid #94A3B8;padding:10px 14px;border-radius:12px;margin-bottom:14px;font-weight:800;">⚠️ تم تمييز هذا الغرض كـ "تم البيع"</div>' if int(row.get("is_sold") or 0) == 1 else ""
+
+    body = f"""
+    <div style="margin-bottom:14px;">
+        <a href="/used" class="btn-outline">← رجوع لسوق المستعمل</a>
+    </div>
+    {sold_banner}
+    <div class="hero-box" style="grid-template-columns: 1fr 1.15fr; align-items:start;">
+        <div>
+            <div style="background:var(--bg-input); border-radius:18px; padding:12px; display:flex; align-items:center; justify-content:center; min-height:290px; border:1px solid var(--border-color);">
+                <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" style="max-width:100%; max-height:340px; object-fit:contain; border-radius:12px;" onerror="this.src='/favicon.svg'" />
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+                {thumbs_html}
+            </div>
+        </div>
+
+        <div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                <span class="badge-used">{html.escape(cond_lbl)}</span>
+                <span class="badge-real">📍 {html.escape(str(row.get("area") or ""))}</span>
+                <span class="tag-pill">{html.escape(str(row.get("category") or ""))}</span>
+                {"<span class='badge-promo'>قابل للتفاوض</span>" if int(row.get("negotiable") or 0) == 1 else ""}
+            </div>
+            <h1 style="font-size:1.55rem; font-weight:900; line-height:1.35; margin-bottom:10px;">{html.escape(str(row.get("title") or ""))}</h1>
+            <div style="font-size:1.85rem; font-weight:900; color:var(--bh-red-bright); margin-bottom:14px;">{p_fmt} BHD</div>
+
+            <div style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:16px; padding:14px 16px; margin-bottom:16px; line-height:1.75; font-size:0.92rem; white-space:pre-line;">
+                {html.escape(str(row.get("description") or ""))}
+            </div>
+
+            <div class="history-mini" style="margin-bottom:16px; flex-wrap:wrap; gap:8px;">
+                <span>البائع: <b>{html.escape(str(row.get("seller_name") or "مستخدم صيدة"))}</b></span>
+                <span>{"📦 بالكرتون" if int(row.get("has_box") or 0) == 1 else "بدون كرتون"}</span>
+                <span>{"🛡️ ضمان ساري" if int(row.get("has_warranty") or 0) == 1 else "بدون ضمان"}</span>
+                <span>النشر: <b>{format_time_ago(row.get("created_at"))}</b></span>
+            </div>
+
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                {wa_btn}
+                {tg_btn}
+            </div>
+
+            {compare_box_html}
+        </div>
+    </div>
+    """
+    return render_layout(str(row.get("title") or "تفاصيل إعلان مستعمل"), "used", body, user=user)
+
+
+@app.get("/wishlist", response_class=HTMLResponse)
+def page_wishlist(request: Request):
+    user = get_current_user(request)
+    if not user or not user.get("id"):
+        body = """
+        <div class="wishlist-empty">
+            <div style="font-size:2.4rem; margin-bottom:10px;">⭐</div>
+            <h1 style="font-size:1.45rem; font-weight:900; margin-bottom:8px;">سجّل دخولك عشان تچوف مفضلتك</h1>
+            <p style="color:var(--text-secondary); font-size:0.94rem; margin-bottom:20px;">
+                احفظ العروض واللقطات اللي تعجبك في حسابك وارجع لها في أي وقت من أي جهاز.
+            </p>
+            <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+                <a href="/login/google?next=%2Fwishlist" class="btn-primary">دخول سريع بقوقل</a>
+                <a href="/login" class="btn-outline">دخول بالإيميل</a>
+            </div>
+        </div>
+        """
+        return render_layout("المفضلة", "wishlist", body, user=None)
+
+    body = """
+    <section class="wishlist-banner">
+        <div>
+            <div class="hero-badge" style="margin-bottom:8px;">⭐ قائمة المفضلة الخاصة بك</div>
+            <h1 class="sec-title" style="font-size:1.55rem;">الصيدات المحفوظة</h1>
+            <div class="sec-sub">كل المنتجات اللي حفظتها من المتاجر في البحرين مع وصول سريع للعرض وإزالة سهلة.</div>
+        </div>
+        <div class="sec-head-actions">
+            <span class="tag-pill" id="wishlistCountPill">0 محفوظ</span>
+            <a href="/deals" class="btn-outline">تصفح العروض ←</a>
+        </div>
+    </section>
+
+    <div class="products-grid" id="wishlistGrid"></div>
+    """
+
+    script = """
+    <script>
+        async function loadWishlist() {
+            const res = await fetch('/api/wishlist');
+            if (!res.ok) return;
+            const data = await res.json();
+            const pill = document.getElementById('wishlistCountPill');
+            if (pill) pill.textContent = `${data.count || 0} محفوظ`;
+
+            const grid = document.getElementById('wishlistGrid');
+            if (!data.items || !data.items.length) {
+                grid.innerHTML = `
+                    <div class="wishlist-empty" style="grid-column: 1 / -1;">
+                        <div style="font-size:2.4rem; margin-bottom:10px;">☆</div>
+                        <h2 style="font-size:1.3rem; font-weight:900; margin-bottom:8px;">قائمة المفضلة فاضية الحين</h2>
+                        <p style="color:var(--text-secondary); font-size:0.92rem; margin-bottom:18px;">
+                            اضغط على نجمة (☆) في أي بطاقة منتج عشان تحفظه هنا وترجع له بأي وقت.
+                        </p>
+                        <a href="/deals" class="btn-primary">اكتشف العروض الحين ←</a>
+                    </div>
+                `;
+                return;
+            }
+
+            grid.innerHTML = data.items.map(item => `
+                <article class="wishlist-card">
+                    <div style="display:flex; flex-direction:column; gap:8px;">
+                        <div class="wishlist-top-row">
+                            <span class="wishlist-badge">⭐ محفوظ في المفضلة</span>
+                            <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(item.saved_ago || '')}</span>
+                        </div>
+                        <h3 class="deal-title" title="${escapeHtml(item.title || '')}">${escapeHtml(item.title || 'منتج محفوظ')}</h3>
+                    </div>
+                    <div style="display:flex; flex-direction:column; gap:12px;">
+                        <div class="price-row" style="background:var(--bg-input); padding:10px 12px; border-radius:12px; border:1px solid var(--border-color);">
+                            <span class="price-now">${escapeHtml(item.price || '')}</span>
+                        </div>
+                        <div class="card-actions" style="grid-template-columns: 1fr auto;">
+                            <a href="${escapeHtml(item.url || '#')}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
+                            <button type="button" class="btn-hist btn-save saved" onclick="removeFromWishlist('${escapeHtml(String(item.deal_key))}', this)">إزالة</button>
+                        </div>
+                    </div>
+                </article>
+            `).join('');
+        }
+
+        async function removeFromWishlist(dealKey, btn) {
+            const res = await fetch('/api/wishlist/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ deal_key: dealKey })
+            });
+            const data = await res.json();
+            if (data.ok && !data.saved) {
+                showToast('تمت الإزالة من المفضلة');
+                await loadWishlist();
+            }
+        }
+
+        loadWishlist();
+    </script>
+    """
+    return render_layout("المفضلة", "wishlist", body, script, user=user)
+
+
 @app.get("/categories", response_class=HTMLResponse)
 def page_categories(request: Request):
     user = get_current_user(request)
     body = """
     <div class="sec-head">
         <div>
-            <h1 class="sec-title">📂 الأقسام</h1>
-            <div class="sec-sub">تصفح كل الأقسام بترتيب مريح أو دوّر باسم القسم على طول</div>
+            <h1 class="sec-title">📂 الأقسام في البحرين</h1>
+            <div class="sec-sub">ابحث عن أي قسم أو اختاره مباشرة لچوفة عروضه</div>
         </div>
         <div id="catsCountBadge" class="tag-pill">قاعدين نحمّل...</div>
     </div>
 
     <div class="directory-search-box">
-        <span style="font-size:1.15rem;" aria-hidden="true">🔍</span>
-        <input type="text" id="categorySearchInput" placeholder="اكتب اسم القسم عشان تلاقيه بسرعة..." autocomplete="off" autofocus />
+        <span>🔎</span>
+        <input type="text" id="catSearchInput" placeholder="ابحث عن قسم (إلكترونيات، عطور، أزياء، منزل، ألعاب...)" />
     </div>
 
     <div class="categories-grid" id="allCatsGrid"></div>
     """
+
     script = """
     <script>
-        let allCategoriesData = [];
+        let allCategories = [];
 
-        function renderFilteredCategories(queryText = '') {
-            const q = String(queryText || '').trim().toLowerCase();
+        function renderCategories(list) {
             const grid = document.getElementById('allCatsGrid');
-            const badge = document.getElementById('catsCountBadge');
-            const filtered = q
-                ? allCategoriesData.filter(c => String(c.name || '').toLowerCase().includes(q))
-                : allCategoriesData;
-
-            badge.textContent = `${filtered.length} قسم`;
-            if (!filtered.length) {
-                grid.innerHTML = '<p style="color:var(--text-secondary); grid-column:1/-1;">ما لقينا قسم يطابق بحثك.</p>';
+            document.getElementById('catsCountBadge').textContent = `${list.length} قسم`;
+            if (!list.length) {
+                grid.innerHTML = '<p style="color:var(--text-secondary);">ما حصلنا قسم يطابق بحثك.</p>';
                 return;
             }
-            grid.innerHTML = filtered.map(c => `
+            grid.innerHTML = list.map(c => `
                 <a href="/deals?category=${encodeURIComponent(c.name)}" class="cat-card">
-                    <div style="display:flex; align-items:center; gap:14px; min-width:0;">
-                        <div class="cat-badge-icon">🎯</div>
+                    <div style="display:flex; align-items:center; gap:12px; min-width:0;">
+                        <div class="cat-badge-icon">🏷️</div>
                         <div style="min-width:0;">
-                            <div style="font-weight:800; font-size:1rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(c.name)}</div>
+                            <div style="font-weight:800; font-size:0.98rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(c.name)}</div>
                             <div style="font-size:0.8rem; color:var(--text-secondary);">${c.count} منتج • خصم لحد ${c.max_discount}%</div>
                         </div>
                     </div>
@@ -3504,17 +6342,70 @@ def page_categories(request: Request):
             `).join('');
         }
 
-        document.getElementById('categorySearchInput').addEventListener('input', function() {
-            renderFilteredCategories(this.value);
+        document.getElementById('catSearchInput').addEventListener('input', function() {
+            const q = this.value.trim().toLowerCase();
+            if (!q) return renderCategories(allCategories);
+            renderCategories(allCategories.filter(c => String(c.name || '').toLowerCase().includes(q)));
         });
 
-        fetch('/api/summary').then(r => r.json()).then(data => {
-            allCategoriesData = Array.isArray(data.categories) ? data.categories : [];
-            renderFilteredCategories(document.getElementById('categorySearchInput').value);
-        });
+        async function loadCats() {
+            const res = await fetch('/api/summary');
+            const data = await res.json();
+            allCategories = data.categories || [];
+            renderCategories(allCategories);
+        }
+        loadCats();
     </script>
     """
     return render_layout("الأقسام", "categories", body, script, user=user)
+
+
+@app.get("/coupons", response_class=HTMLResponse)
+def page_coupons(request: Request):
+    user = get_current_user(request)
+    coupons = [
+        {"store": "نون البحرين", "code": "BH20", "desc": "خصم إضافي على مختارات الإلكترونيات والأزياء في البحرين", "url": "https://www.noon.com/bahrain-ar/"},
+        {"store": "نمشي البحرين", "code": "NAMSHIBH", "desc": "توفير إضافي على تشكيلة الأزياء والأحذية والشنط", "url": "https://bh.namshi.com/"},
+        {"store": "إكسترا البحرين", "code": "EXTRA10", "desc": "عروض وتخفيضات الأجهزة المنزلية والإلكترونيات", "url": "https://bh.extra.com/"},
+        {"store": "ميكروليس البحرين", "code": "MICROBH", "desc": "لقطات قطع الكمبيوتر والجيمنج والإكسسوارات في البحرين", "url": "https://bahrain.microless.com/"},
+    ]
+    cards = "".join([
+        f"""
+        <div class="coupon-card">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong style="font-size:1.05rem;">{html.escape(c['store'])}</strong>
+                <span class="tag-pill">فعّال</span>
+            </div>
+            <p style="font-size:0.88rem; color:var(--text-secondary); line-height:1.6;">{html.escape(c['desc'])}</p>
+            <div class="coupon-code-box" onclick="copyCoupon('{html.escape(c['code'])}')">
+                <span>{html.escape(c['code'])}</span>
+                <span style="font-size:0.8rem;">انسخ الكود 📋</span>
+            </div>
+            <a href="{html.escape(apply_affiliate(c['url']))}" target="_blank" rel="noopener" class="btn-buy">روح للمتجر واستخدم الكود ↗</a>
+        </div>
+        """
+        for c in coupons
+    ])
+    body = f"""
+    <div class="sec-head">
+        <div>
+            <h1 class="sec-title">🎟️ كوبونات الخصم في البحرين</h1>
+            <div class="sec-sub">اضغط على أي كود عشان تنسخه وبعدين روح للمتجر</div>
+        </div>
+    </div>
+    <div class="products-grid" style="grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));">
+        {cards}
+    </div>
+    """
+    script = """
+    <script>
+        function copyCoupon(code) {
+            navigator.clipboard.writeText(code);
+            showToast('تم نسخ الكود: ' + code);
+        }
+    </script>
+    """
+    return render_layout("كوبونات الخصم", "coupons", body, script, user=user)
 
 
 @app.get("/stores", response_class=HTMLResponse)
@@ -3528,342 +6419,78 @@ def page_stores(request: Request):
         "advancedpc_bh", "lulu_bh", "ishop_bh", "aivi_bh", "soko_bh", "talabat_mart_bh",
         "flormar_bh", "ninja_bh", "asq_bh", "almajed4oud_bh", "bbw_bh", "miniso_bh"
     ]
-    cards = []
+    cards_parts = []
     for k in store_order:
         meta = STORE_META[k]
-        search_terms = html.escape(f"{meta['label']} {meta['badge']} {k}".lower())
-        cards.append(f"""
-            <a href="/deals?store={k}" class="store-card" data-store-search="{search_terms}" style="border-color: rgba(255, 255, 255, 0.14);">
-                <div class="store-icon-box">
-                    <img src="{meta['logo']}" alt="{html.escape(meta['badge'])}" class="store-logo-img"
-                         onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
-                    <span class="store-fallback-badge" style="display:none; background:{meta['accent']}; color:{'#111827' if meta['text_dark'] else '#FFFFFF'};">{html.escape(meta['badge'])}</span>
-                </div>
+        icon_html = f"""
+            <div class="store-icon-box">
+                <img src="{meta['logo']}" alt="{html.escape(meta['badge'])}" class="store-logo-img"
+                     onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
+                <span class="store-fallback-badge" style="display:none; background:{meta['accent']}; color:{'#111827' if meta['text_dark'] else '#FFFFFF'};">{html.escape(meta['badge'])}</span>
+            </div>
+        """
+        cards_parts.append(f"""
+            <a href="/deals?store={k}" class="store-card" data-store-search="{html.escape((meta['label'] + ' ' + meta['badge'] + ' ' + k).lower())}">
+                {icon_html}
                 <div class="store-name">{html.escape(meta['label'])}</div>
-                <div style="font-size:0.76rem; color:var(--text-secondary); margin-bottom:6px;">BH البحرين • عملة BHD</div>
-                <div class="store-meta" id="pageStoreMeta_{k}">شغال الحين</div>
+                <div class="store-meta" id="storeCount_{k}">جاري الحساب...</div>
             </a>
         """)
+    cards = "".join(cards_parts)
+
     body = f"""
     <div class="sec-head">
         <div>
-            <h1 class="sec-title">🏬 المتاجر في البحرين 🇧🇭</h1>
-            <div class="sec-sub">كل المتاجر مرتبة في صفوف أو دوّر باسم المتجر على طول</div>
+            <h1 class="sec-title">🏬 المتاجر اللي نراقبها في البحرين ({len(store_order)} متجر)</h1>
+            <div class="sec-sub">ابحث عن أي متجر أو اختاره عشان تچوف عروضه وتاريخ أسعاره</div>
         </div>
         <div id="storesCountBadge" class="tag-pill">{len(store_order)} متجر</div>
     </div>
 
     <div class="directory-search-box">
-        <span style="font-size:1.15rem;" aria-hidden="true">🔍</span>
-        <input type="text" id="storeSearchInput" placeholder="اكتب اسم المتجر عشان تلاقيه بسرعة (نون، نمشي، إكسترا، طلبات...)" autocomplete="off" autofocus />
+        <span>🔎</span>
+        <input type="text" id="storeSearchInput" placeholder="ابحث عن متجر (نون، نمشي، إكسترا، ميكروليس، لولو، طلبات مارت...)" />
     </div>
 
-    <div class="stores-grid" id="allStoresGrid">
-        {"".join(cards)}
-    </div>
+    <div class="stores-grid" id="allStoresGrid">{cards}</div>
     """
     script = """
     <script>
-        function filterStoresGrid(queryText = '') {
-            const q = String(queryText || '').trim().toLowerCase();
-            const cards = Array.from(document.querySelectorAll('#allStoresGrid .store-card'));
-            let visibleCount = 0;
-            cards.forEach(card => {
-                const hay = (card.getAttribute('data-store-search') || card.textContent || '').toLowerCase();
-                const match = !q || hay.includes(q);
-                card.style.display = match ? '' : 'none';
-                if (match) visibleCount += 1;
-            });
-            const badge = document.getElementById('storesCountBadge');
-            if (badge) badge.textContent = `${visibleCount} متجر`;
-        }
-
         document.getElementById('storeSearchInput').addEventListener('input', function() {
-            filterStoresGrid(this.value);
+            const q = this.value.trim().toLowerCase();
+            const storeCards = Array.from(document.querySelectorAll('#allStoresGrid .store-card'));
+            let visible = 0;
+            storeCards.forEach(card => {
+                const hay = card.getAttribute('data-store-search') || '';
+                const show = !q || hay.includes(q);
+                card.style.display = show ? '' : 'none';
+                if (show) visible++;
+            });
+            document.getElementById('storesCountBadge').textContent = `${visible} متجر`;
         });
 
-        fetch('/api/summary').then(r => r.json()).then(d => {
-            const st = d.stores || {};
+        async function loadStoreCounts() {
+            const res = await fetch('/api/summary');
+            const data = await res.json();
+            const st = data.stores || {};
             Object.keys(st).forEach(k => {
-                const el = document.getElementById('pageStoreMeta_' + k);
+                const el = document.getElementById('storeCount_' + k);
                 if (el) {
-                    el.textContent = `${st[k].count} منتج • خصومات لحد ${st[k].max_discount}%`;
+                    el.textContent = `${st[k].count} منتج • خصم لحد ${st[k].max_discount}%`;
                 }
             });
             const sdg = st.sharafdg_bh || st.sharaf_bh;
-            const sdgEl = document.getElementById('pageStoreMeta_sharafdg_bh');
+            const sdgEl = document.getElementById('storeCount_sharafdg_bh');
             if (sdg && sdgEl) {
-                sdgEl.textContent = `${sdg.count} منتج • خصومات لحد ${sdg.max_discount}%`;
+                sdgEl.textContent = `${sdg.count} منتج • خصم لحد ${sdg.max_discount}%`;
             }
-        });
+        }
+        loadStoreCounts();
     </script>
     """
     return render_layout("المتاجر", "stores", body, script, user=user)
 
 
-@app.get("/wishlist", response_class=HTMLResponse)
-def page_wishlist(request: Request):
-    user = get_current_user(request)
-    if not user or not user.get("id"):
-        body = """
-        <div class="wishlist-empty">
-            <div style="font-size:2.4rem; margin-bottom:10px;">⭐</div>
-            <h1 style="font-size:1.45rem; font-weight:900; margin-bottom:8px;">سجّل دخولك عشان تفتح قائمة المفضلة</h1>
-            <p style="color:var(--text-secondary); font-size:0.94rem; margin-bottom:20px;">
-                احفظ عروضك المفضلة وتابع أسعارها في البحرين بكل سهولة.
-            </p>
-            <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
-                <a href="/login/google?next=%2Fwishlist" class="btn-primary">دخول سريع بقوقل</a>
-                <a href="/login" class="btn-outline">دخول بالإيميل</a>
-            </div>
-        </div>
-        """
-        return render_layout("المفضلة", "deals", body, user=None)
-
-    conn = get_db()
-    cur = conn.cursor()
-    saved_items = []
-    try:
-        cur.execute(
-            _sql(conn, "SELECT deal_key, title, price, url, created_at FROM saved_deals WHERE user_id = ? ORDER BY created_at DESC"),
-            (int(user["id"]),),
-        )
-        saved_items = [_row_to_dict(r) for r in cur.fetchall()]
-    finally:
-        conn.close()
-
-    if not saved_items:
-        cards_html = """
-            <div class="wishlist-empty" style="grid-column: 1 / -1;">
-                <div style="font-size:2.3rem; margin-bottom:10px;">⭐</div>
-                <h2 style="font-size:1.25rem; font-weight:900; margin-bottom:8px;">قائمة المفضلة فاضية الحين</h2>
-                <p style="color:var(--text-secondary); font-size:0.92rem; margin-bottom:18px;">
-                    احفظ أي عرض يعجبك من صفحة العروض عشان ترجعله بسرعة وتتابع سعره.
-                </p>
-                <a href="/deals" class="btn-primary">🔥 چوف العروض الحين</a>
-            </div>
-        """
-    else:
-        parts = []
-        for it in saved_items:
-            raw_key = str(it.get("deal_key") or "")
-            d_key = html.escape(raw_key)
-            d_title = html.escape(str(it.get("title") or "منتج محفوظ"))
-            d_price = html.escape(str(it.get("price") or ""))
-            d_url = html.escape(apply_affiliate(str(it.get("url") or "#")))
-            d_ago = html.escape(format_time_ago(it.get("created_at")))
-            parts.append(f"""
-                <article class="wishlist-card">
-                    <div style="display:flex; flex-direction:column; gap:10px;">
-                        <div class="wishlist-top-row">
-                            <span class="wishlist-badge">⭐ محفوظ في المفضلة</span>
-                            <span style="font-size:0.75rem; color:var(--text-secondary); font-weight:700;">{d_ago}</span>
-                        </div>
-                        <h3 class="deal-title" title="{d_title}">{d_title}</h3>
-                    </div>
-                    <div style="display:flex; flex-direction:column; gap:12px;">
-                        <div class="price-row" style="background:var(--bg-input); padding:10px 12px; border-radius:12px; border:1px solid var(--border-color); justify-content:space-between;">
-                            <span class="price-now">{d_price}</span>
-                            <span style="font-size:0.74rem; color:var(--text-muted); font-weight:700;">BHD</span>
-                        </div>
-                        <div class="card-actions" style="grid-template-columns: 1fr auto auto;">
-                            <a href="{d_url}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist" onclick="openHistoryModal('{d_key}')" title="چوف تاريخ السعر">📊</button>
-                            <button type="button" class="btn-hist btn-save saved" onclick="removeSavedItem(this, '{d_key}')">حذف</button>
-                        </div>
-                    </div>
-                </article>
-            """)
-        cards_html = "".join(parts)
-
-    safe_user_name = html.escape(str(user.get("name") or ""))
-    body = f"""
-    <section class="wishlist-banner">
-        <div>
-            <div class="hero-badge" style="margin-bottom:8px;">⭐ قائمة المتابعة مالتك</div>
-            <h1 class="sec-title" style="font-size:1.55rem;">عروضي المفضلة {f"— {safe_user_name}" if safe_user_name else ""}</h1>
-            <div class="sec-sub">كل المنتجات اللي حفظتها في مكان واحد مرتب عشان تتابع السعر وتروح للمتجر على طول</div>
-        </div>
-        <div class="sec-head-actions">
-            <span class="tag-pill" id="wishlistCountPill">{len(saved_items)} منتج محفوظ</span>
-            <a href="/deals" class="btn-primary">⚡ ضيف عروض يديدة</a>
-            <a href="/logout" class="btn-outline">خروج</a>
-        </div>
-    </section>
-
-    <div class="products-grid" id="wishlistGrid">{cards_html}</div>
-    """
-    script = """
-    <script>
-        async function removeSavedItem(btn, dealKey) {
-            const res = await fetch('/api/wishlist/toggle', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ deal_key: dealKey })
-            });
-            const data = await res.json();
-            if (data.ok && !data.saved) {
-                const card = btn.closest('.wishlist-card');
-                if (card) card.remove();
-                const remaining = document.querySelectorAll('#wishlistGrid .wishlist-card').length;
-                const pill = document.getElementById('wishlistCountPill');
-                if (pill) pill.textContent = `${remaining} منتج محفوظ`;
-                if (remaining === 0) {
-                    document.getElementById('wishlistGrid').innerHTML = `
-                        <div class="wishlist-empty" style="grid-column: 1 / -1;">
-                            <div style="font-size:2.3rem; margin-bottom:10px;">⭐</div>
-                            <h2 style="font-size:1.25rem; font-weight:900; margin-bottom:8px;">قائمة المفضلة فاضية الحين</h2>
-                            <p style="color:var(--text-secondary); font-size:0.92rem; margin-bottom:18px;">
-                                احفظ أي عرض يعجبك من صفحة العروض عشان ترجعله بسرعة وتتابع سعره.
-                            </p>
-                            <a href="/deals" class="btn-primary">🔥 چوف العروض الحين</a>
-                        </div>
-                    `;
-                }
-            }
-        }
-    </script>
-    """
-    return render_layout("المفضلة", "deals", body, script, user=user)
-
-
-@app.get("/coupons", response_class=HTMLResponse)
-def page_coupons(request: Request):
-    user = get_current_user(request)
-    body = f"""
-    <section class="hero-box" style="grid-template-columns:1fr; padding:26px 28px;">
-        <div>
-            <div class="hero-badge">🎟️ كوبونات البحرين</div>
-            <h1 class="hero-title" style="font-size:1.75rem;">أكواد خصم إضافية</h1>
-            <p class="hero-desc" style="margin-bottom:0;">
-                دوس على الكود بيننسخ على طول، وحطه في خانة الكوبون وقت الدفع في المتجر.
-            </p>
-        </div>
-    </section>
-
-    <div class="products-grid" style="margin-bottom:28px;">
-        <div class="coupon-card">
-            <div style="display:flex; align-items:center; justify-content:space-between;">
-                <div style="display:flex; align-items:center; gap:10px;">
-                    <div class="store-icon-box" style="width:46px; height:46px; margin:0; padding:5px;">
-                        <img src="/static/noon_bh.png" alt="noon" class="store-logo-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
-                        <span class="store-fallback-badge" style="display:none; background:#FACC15; color:#111;">noon</span>
-                    </div>
-                    <div>
-                        <div style="font-weight:800;">كوبون نون البحرين</div>
-                        <div style="font-size:0.78rem; color:var(--text-secondary);">كود يتحدث باستمرار</div>
-                    </div>
-                </div>
-                <span class="tag-pill">شغال</span>
-            </div>
-            <p style="font-size:0.86rem; color:var(--text-secondary);">
-                خصم إضافي على طلبك من نون البحرين (مثال: M22).
-            </p>
-            <div class="coupon-code-box" onclick="copyCoupon('M22', this)">
-                <span>M22</span>
-                <span style="font-size:0.82rem;">📋 دوس للنسخ</span>
-            </div>
-            <a href="https://www.noon.com/bahrain-ar/" target="_blank" rel="noopener" class="btn-outline" style="text-align:center;">روح لموقع نون البحرين ↗</a>
-        </div>
-    </div>
-
-    <div style="background:linear-gradient(135deg, #0088cc, #0284c7); color:#fff; border-radius:20px; padding:24px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; box-shadow:var(--shadow-card);">
-        <div>
-            <h3 style="font-size:1.2rem; font-weight:900; margin-bottom:4px;">✈️ دش قناة صيدة على تيليجرام — لا يفوتك!</h3>
-            <p style="font-size:0.9rem; opacity:0.92;">أي صيدة قوية أو كود يديد ينزل على القناة أول بأول قبل لا يخلص.</p>
-        </div>
-        <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" style="background:#fff; color:#0284c7; padding:10px 20px; border-radius:12px; font-weight:900;">دش القناة الحين ↗</a>
-    </div>
-    """
-    script = """
-    <script>
-        function copyCoupon(code, el) {
-            navigator.clipboard.writeText(code);
-            const label = el.querySelector('span:last-child');
-            const orig = label.textContent;
-            label.textContent = '✅ اننسخ!';
-            setTimeout(() => { label.textContent = orig; }, 1800);
-        }
-    </script>
-    """
-    return render_layout("كوبونات الخصم", "coupons", body, script, user=user)
-
-
-@app.get("/login", response_class=HTMLResponse)
-def page_login(request: Request, error: str = ""):
-    user = get_current_user(request)
-    err_msg = "الدخول بقوقل مو مفعّل الحين." if error == "google_not_configured" else error
-    err_html = (
-        f'<div style="background:rgba(239,68,68,0.14);border:1px solid #EF4444;color:#FCA5A5;padding:10px 12px;border-radius:10px;margin-bottom:14px;font-size:0.85rem;font-weight:700;">{html.escape(err_msg)}</div>'
-        if err_msg
-        else ""
-    )
-    body = f"""
-    <div class="auth-wrap">
-        <h1 style="font-size:1.5rem; font-weight:900; margin-bottom:6px; text-align:center;">يا هلا بيك 👋</h1>
-        <p style="font-size:0.86rem; color:var(--text-secondary); text-align:center; margin-bottom:20px;">
-            سجّل دخولك عشان تتابع مفضلتك وتنبيهاتك في صيدة
-        </p>
-        {err_html}
-        <a href="/login/google" class="btn-primary" style="width:100%; justify-content:center; padding:12px; font-size:0.95rem; margin-bottom:16px;">دخول سريع بقوقل</a>
-        <form action="/auth/login" method="post">
-            <div class="form-group">
-                <label>الإيميل</label>
-                <input type="email" name="email" required placeholder="name@example.com" />
-            </div>
-            <div class="form-group">
-                <label>كلمة المرور</label>
-                <input type="password" name="password" required placeholder="••••••••" />
-            </div>
-            <button type="submit" class="btn-outline" style="width:100%; padding:11px; font-size:0.92rem; cursor:pointer;">دخول</button>
-        </form>
-        <p style="text-align:center; margin-top:16px; font-size:0.85rem; color:var(--text-secondary);">
-            ما عندك حساب؟ <a href="/register" style="color:var(--bh-red-bright); font-weight:800;">سوّلك حساب يديد</a>
-        </p>
-    </div>
-    """
-    return render_layout("تسجيل الدخول", "login", body, user=user)
-
-
-@app.get("/register", response_class=HTMLResponse)
-def page_register(request: Request, error: str = ""):
-    user = get_current_user(request)
-    err_html = (
-        f'<div style="background:rgba(239,68,68,0.14);border:1px solid #EF4444;color:#FCA5A5;padding:10px 12px;border-radius:10px;margin-bottom:14px;font-size:0.85rem;font-weight:700;">{html.escape(error)}</div>'
-        if error
-        else ""
-    )
-    body = f"""
-    <div class="auth-wrap">
-        <h1 style="font-size:1.5rem; font-weight:900; margin-bottom:6px; text-align:center;">سوّلك حساب ببلاش 🎯</h1>
-        <p style="font-size:0.86rem; color:var(--text-secondary); text-align:center; margin-bottom:20px;">
-            احفظ المنتجات اللي تهمك وتابع تاريخ أسعارها في البحرين
-        </p>
-        {err_html}
-        <a href="/login/google" class="btn-primary" style="width:100%; justify-content:center; padding:12px; font-size:0.95rem; margin-bottom:16px;">كمل بقوقل</a>
-        <form action="/auth/register" method="post">
-            <div class="form-group">
-                <label>الاسم</label>
-                <input type="text" name="name" required placeholder="مثال: علي" />
-            </div>
-            <div class="form-group">
-                <label>الإيميل</label>
-                <input type="email" name="email" required placeholder="name@example.com" />
-            </div>
-            <div class="form-group">
-                <label>كلمة المرور</label>
-                <input type="password" name="password" required minlength="6" placeholder="6 أحرف على الأقل" />
-            </div>
-            <button type="submit" class="btn-outline" style="width:100%; padding:11px; font-size:0.92rem; cursor:pointer;">افتح الحساب</button>
-        </form>
-        <p style="text-align:center; margin-top:16px; font-size:0.85rem; color:var(--text-secondary);">
-            عندك حساب من قبل؟ <a href="/login" style="color:var(--bh-red-bright); font-weight:800;">دش من هني</a>
-        </p>
-    </div>
-    """
-    return render_layout("حساب يديد", "register", body, user=user)
-
-
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)
+    ensure_db_ready()
+    uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), reload=False)
