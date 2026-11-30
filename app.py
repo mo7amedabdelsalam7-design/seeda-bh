@@ -43,6 +43,7 @@ except Exception:
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 import requests
 import urllib3
 import uvicorn
@@ -377,6 +378,7 @@ def _detect_store_name_from_url(raw_url: str) -> str:
         host = host[4:]
     host_map = {
         "noon.com": "نون",
+        "extra.com": "إكسترا البحرين",
         "namshi.com": "نمشي",
         "microless.com": "ميكروليس",
         "bahrain.microless.com": "ميكروليس البحرين",
@@ -923,6 +925,255 @@ def _fetch_noon_product_data(raw_url: str, parsed: Any) -> Optional[dict[str, An
     return None
 
 
+
+
+def _extract_price_from_rendered_text(text_value: str) -> tuple[Optional[float], Optional[str]]:
+    """Extract a currency-labelled price from visible product text."""
+    text_value = html.unescape(str(text_value or "")).replace("\xa0", " ")
+    patterns = [
+        (r"(?:BHD|د\.ب|BD)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)", "BHD"),
+        (r"([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:BHD|د\.ب|BD)", "BHD"),
+        (r"(?:SAR|ر\.س)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)", "SAR"),
+        (r"([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:SAR|ر\.س)", "SAR"),
+        (r"(?:AED|د\.إ)\s*([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)", "AED"),
+        (r"([0-9٠-٩]+(?:[.,٫٬][0-9٠-٩]+)?)\s*(?:AED|د\.إ)", "AED"),
+    ]
+    for pattern, currency in patterns:
+        match = re.search(pattern, text_value, re.IGNORECASE)
+        if match:
+            value = _parse_price_number(match.group(1))
+            if value is not None:
+                return value, currency
+    return None, None
+
+
+def _extra_locale_alternate_url(target: str) -> Optional[str]:
+    """Return the other eXtra Bahrain locale for the same product URL."""
+    try:
+        parsed = urlsplit(target)
+        path = parsed.path or ""
+        if path.startswith("/ar-bh/"):
+            path = "/en-bh/" + path[len("/ar-bh/"):]
+        elif path.startswith("/en-bh/"):
+            path = "/ar-bh/" + path[len("/en-bh/"):]
+        else:
+            return None
+        return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
+    except Exception:
+        return None
+
+
+def _fetch_rendered_product_data(target: str, headers: dict[str, str]) -> dict[str, Any]:
+    """
+    Render a JS-driven product page as a fallback to the lightweight HTML scraper.
+    Every HTTP(S) browser request is checked against public DNS addresses to avoid
+    navigating to private/internal network destinations.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:
+        logging.warning("Playwright is unavailable for product rendering: %s", type(exc).__name__)
+        return {}
+
+    browser = None
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            context = browser.new_context(
+                user_agent=headers.get("User-Agent", "Mozilla/5.0"),
+                locale="ar-BH",
+                viewport={"width": 1440, "height": 1000},
+                java_script_enabled=True,
+                service_workers="block",
+            )
+
+            checked_origins: dict[tuple[str, str, int], bool] = {}
+
+            def guard_request(route):
+                request_url = route.request.url
+                try:
+                    parsed_request = urlparse(request_url)
+                    if parsed_request.scheme in {"data", "blob", "about"}:
+                        route.continue_()
+                        return
+                    if parsed_request.scheme not in {"http", "https"} or not parsed_request.hostname:
+                        route.abort()
+                        return
+                    origin_key = (
+                        parsed_request.scheme,
+                        parsed_request.hostname.lower(),
+                        parsed_request.port or (443 if parsed_request.scheme == "https" else 80),
+                    )
+                    if origin_key not in checked_origins:
+                        checked_origins[origin_key] = bool(_public_product_addresses(request_url))
+                    if checked_origins[origin_key]:
+                        route.continue_()
+                    else:
+                        route.abort()
+                except Exception:
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+
+            context.route("**/*", guard_request)
+            page = context.new_page()
+            page.set_default_navigation_timeout(25000)
+            page.set_default_timeout(10000)
+            page.goto(target, wait_until="domcontentloaded", timeout=25000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            try:
+                page.wait_for_function(
+                    """() => {
+                        const body = document.body?.innerText || '';
+                        return !!document.querySelector('h1') &&
+                            (/BHD|د\\.ب|BD|SAR|AED/i.test(body) ||
+                             !!document.querySelector('[itemprop="price"], meta[property="product:price:amount"]'));
+                    }""",
+                    timeout=7000,
+                )
+            except Exception:
+                pass
+            page.wait_for_timeout(1200)
+
+            dom_data = page.evaluate(
+                """() => {
+                    const visible = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0 &&
+                            s.display !== 'none' && s.visibility !== 'hidden';
+                    };
+                    const meta = (selector) => {
+                        const el = document.querySelector(selector);
+                        return el ? (el.content || el.getAttribute('content') || '') : '';
+                    };
+                    const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
+                    const h1 = document.querySelector('main h1') ||
+                               document.querySelector('#storeContent h1') ||
+                               document.querySelector('h1');
+                    const title = clean(meta('meta[property="og:title"]') ||
+                                        meta('meta[name="twitter:title"]') ||
+                                        h1?.innerText || document.title);
+                    const skuMatch = location.pathname.match(/\\/p\\/([^/?#]+)/i);
+                    const sku = skuMatch ? skuMatch[1] : '';
+
+                    const productRoot = (() => {
+                        let el = h1;
+                        for (let i = 0; i < 5 && el; i++, el = el.parentElement) {
+                            const t = el.innerText || '';
+                            if (/BHD|د\\.ب|BD/i.test(t) && t.length < 5000) return el;
+                        }
+                        return document.querySelector('#storeContent') ||
+                               document.querySelector('main') || document.body;
+                    })();
+
+                    const priceSelectors = [
+                        'meta[property="product:price:amount"]',
+                        '[itemprop="price"]',
+                        '[data-testid*="price"]',
+                        '[class*="current-price"]',
+                        '[class*="price-current"]',
+                        '[class*="product-price"]',
+                        '[class*="priceValue"]',
+                        '[class*="price"]'
+                    ];
+                    let priceText = '';
+                    for (const selector of priceSelectors) {
+                        const nodes = Array.from(productRoot.querySelectorAll(selector));
+                        for (const node of nodes) {
+                            if (!visible(node)) continue;
+                            const cls = String(node.className || '').toLowerCase();
+                            if (/old|was|original|strike|saving|discount/.test(cls)) continue;
+                            const value = clean(node.getAttribute('content') ||
+                                                node.getAttribute('data-price') ||
+                                                node.innerText || node.textContent);
+                            if (value && value.length < 100 &&
+                                (/BHD|د\\.ب|BD|SAR|AED/i.test(value) || /^\\d[\\d.,٫٬]*$/.test(value))) {
+                                priceText = value;
+                                break;
+                            }
+                        }
+                        if (priceText) break;
+                    }
+                    if (!priceText) {
+                        const body = clean(productRoot.innerText || document.body?.innerText || '');
+                        const match = body.match(/(?:BHD|د\\.ب|BD|SAR|AED)\\s*[0-9٠-٩][0-9٠-٩.,٫٬]*|[0-9٠-٩][0-9٠-٩.,٫٬]*\\s*(?:BHD|د\\.ب|BD|SAR|AED)/i);
+                        priceText = match ? match[0] : '';
+                    }
+
+                    const imageMeta = meta('meta[property="og:image:secure_url"]') ||
+                                      meta('meta[property="og:image"]') ||
+                                      meta('meta[name="twitter:image"]');
+                    const imgs = Array.from(document.querySelectorAll(
+                        '#storeContent img, main img, [class*="product"] img, [class*="gallery"] img, img'
+                    )).filter(visible).map((img) => {
+                        const src = img.currentSrc || img.src || img.getAttribute('data-src') ||
+                                    img.getAttribute('data-original') || '';
+                        const alt = clean(img.alt || img.title || '');
+                        const cls = String(img.className || '').toLowerCase();
+                        const width = img.naturalWidth || img.width || 0;
+                        let score = 0;
+                        if (sku && src.toLowerCase().includes(sku.toLowerCase())) score += 120;
+                        if (alt && title && title.toLowerCase().includes(alt.toLowerCase())) score += 25;
+                        if (/product|gallery|zoom|pdp/.test(cls)) score += 25;
+                        if (width >= 250) score += 20;
+                        if (/logo|icon|banner|sprite|placeholder|payment/.test(src + ' ' + cls)) score -= 100;
+                        if (!/^https?:/i.test(src)) score -= 20;
+                        return {src, score, width};
+                    }).filter(x => x.src && x.score > 0)
+                      .sort((a, b) => b.score - a.score);
+                    const image = imageMeta || (imgs[0] ? imgs[0].src : '');
+                    const bodyText = clean(productRoot.innerText || document.body?.innerText || '');
+                    const currency = meta('meta[property="product:price:currency"]') ||
+                                     ( /BHD|د\\.ب|BD/i.test(priceText + ' ' + bodyText) ? 'BHD' :
+                                       /SAR|ر\\.س/i.test(priceText + ' ' + bodyText) ? 'SAR' :
+                                       /AED|د\\.إ/i.test(priceText + ' ' + bodyText) ? 'AED' : '');
+                    return {title, image, priceText, bodyText, currency, html: document.documentElement.outerHTML};
+                }"""
+            )
+            rendered_html = str(dom_data.get("html") or "")
+            ld_title, ld_price, ld_curr, ld_image = _extract_from_json_ld(rendered_html, page.url)
+            meta_title, meta_price, meta_curr, meta_image = _extract_meta_title_price_image(rendered_html, page.url)
+            dom_price, dom_curr = _extract_dom_price_fallback(rendered_html)
+            text_price, text_curr = _extract_price_from_rendered_text(
+                str(dom_data.get("priceText") or "") + " " + str(dom_data.get("bodyText") or "")
+            )
+            title = ld_title or meta_title or str(dom_data.get("title") or "").strip() or None
+            image = ld_image or meta_image or _normalize_extracted_image_url(dom_data.get("image"), page.url) or ""
+            price = ld_price if ld_price is not None else (
+                meta_price if meta_price is not None else
+                text_price if text_price is not None else dom_price
+            )
+            currency = ld_curr or meta_curr or text_curr or dom_curr or str(dom_data.get("currency") or "").upper() or None
+            return {
+                "product_title": title,
+                "title_extracted": bool(title),
+                "image_url": image,
+                "price": price,
+                "currency": currency,
+                "rendered": True,
+                "final_url": page.url,
+            }
+    except Exception as exc:
+        logging.warning("Rendered product fetch failed: %s", type(exc).__name__)
+        return {}
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+
 def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
     target = (raw_url or "").strip()
     if target.startswith("//"):
@@ -937,12 +1188,13 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
     store_name = _detect_store_name_from_url(target)
     host = (parsed.hostname or "").lower()
     is_noon = host == "noon.com" or host.endswith(".noon.com")
+    is_extra = host == "extra.com" or host.endswith(".extra.com")
     if is_noon and "bahrain-" in (parsed.path or "").lower():
         store_name = "نون البحرين"
-    noon_data = _fetch_noon_product_data(target, parsed) if is_noon else None
+    elif is_extra and ("/ar-bh/" in (parsed.path or "").lower() or "/en-bh/" in (parsed.path or "").lower()):
+        store_name = "إكسترا البحرين"
 
-    # If Noon returns the complete structured product record, avoid scraping its
-    # JavaScript-rendered HTML page entirely.
+    noon_data = _fetch_noon_product_data(target, parsed) if is_noon else None
     if noon_data:
         noon_title = str(noon_data.get("product_title") or "").strip()
         noon_image = str(noon_data.get("image_url") or "").strip()
@@ -964,15 +1216,15 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
         "Accept-Language": "ar-BH,ar;q=0.9,en-US;q=0.8,en;q=0.7",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
+    html_text, final_url = "", target
     try:
         html_text, final_url = _fetch_product_html(target, headers)
     except (requests.RequestException, urllib3.exceptions.HTTPError, ValueError, OSError) as exc:
-        logging.warning("Product page fetch failed for %s: %s", host, type(exc).__name__)
-        html_text, final_url = "", target
+        logging.warning("Static product fetch failed for %s: %s", host, type(exc).__name__)
 
-    ld_title, ld_price, ld_curr, ld_image = (None, None, None, None)
-    meta_title, meta_price, meta_curr, meta_image = (None, None, None, None)
-    dom_price, dom_curr = (None, None)
+    ld_title = ld_price = ld_curr = ld_image = None
+    meta_title = meta_price = meta_curr = meta_image = None
+    dom_price = dom_curr = None
     if html_text:
         ld_title, ld_price, ld_curr, ld_image = _extract_from_json_ld(html_text, final_url)
         meta_title, meta_price, meta_curr, meta_image = _extract_meta_title_price_image(html_text, final_url)
@@ -982,15 +1234,12 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
         (noon_data or {}).get("product_title")
         or ld_title
         or meta_title
-        or (parsed.path.strip("/").split("/")[-3].replace("-", " ")[:120] if is_noon and len([x for x in parsed.path.split("/") if x]) >= 3 else parsed.path.strip("/").split("/")[-1].replace("-", " ")[:120])
+        or (parsed.path.strip("/").split("/")[-3].replace("-", " ")[:120]
+            if is_noon and len([x for x in parsed.path.split("/") if x]) >= 3
+            else parsed.path.strip("/").split("/")[-1].replace("-", " ")[:120])
         or store_name
     )
-    image_url = (
-        (noon_data or {}).get("image_url")
-        or ld_image
-        or meta_image
-        or ""
-    )
+    image_url = (noon_data or {}).get("image_url") or ld_image or meta_image or ""
     price = (
         (noon_data or {}).get("price")
         if (noon_data or {}).get("price") is not None
@@ -1003,34 +1252,59 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
         or ld_curr
         or meta_curr
         or dom_curr
-        or ("BHD" if is_noon and "bahrain-" in (parsed.path or "").lower() else "BHD" if ".bh" in host or "bahrain" in target.lower() else "USD")
+        or ("BHD" if is_noon and "bahrain-" in (parsed.path or "").lower()
+            else "BHD" if is_extra and ("/ar-bh/" in (parsed.path or "").lower() or "/en-bh/" in (parsed.path or "").lower())
+            else "BHD" if ".bh" in host or "bahrain" in target.lower()
+            else "USD")
     )
-    title_extracted = bool(
-        (noon_data or {}).get("title_extracted")
-        or ld_title
-        or meta_title
-    )
+    title_extracted = bool((noon_data or {}).get("title_extracted") or ld_title or meta_title)
+
+    # Generic JS-rendered fallback: used for eXtra and any other store whose product
+    # data is injected after the initial HTML response.
+    needs_render = not (title_extracted and image_url and price is not None)
+    if needs_render:
+        rendered = _fetch_rendered_product_data(target, headers)
+        # eXtra Bahrain sometimes exposes more product metadata on the alternate
+        # Arabic/English locale while retaining the same product ID and market.
+        if is_extra and not (
+            rendered.get("product_title") and rendered.get("image_url") and rendered.get("price") is not None
+        ):
+            alternate = _extra_locale_alternate_url(target)
+            if alternate:
+                alternate_rendered = _fetch_rendered_product_data(alternate, headers)
+                for key in ("product_title", "image_url", "price", "currency", "title_extracted", "final_url"):
+                    if not rendered.get(key) and alternate_rendered.get(key):
+                        rendered[key] = alternate_rendered[key]
+        title = rendered.get("product_title") or title
+        image_url = rendered.get("image_url") or image_url
+        if rendered.get("price") is not None:
+            price = rendered["price"]
+        currency = rendered.get("currency") or currency
+        title_extracted = bool(rendered.get("title_extracted") or title_extracted)
+        if rendered.get("final_url"):
+            final_url = str(rendered["final_url"])
 
     result = {
         "ok": price is not None,
-        "store_name": (noon_data or {}).get("store_name") or store_name,
-        "product_title": title,
-        "title_extracted": title_extracted,
-        "image_url": image_url,
-        "currency": currency,
+        "store_name": store_name,
+        "product_title": str(title or "").strip()[:180],
+        "title_extracted": bool(title_extracted),
+        "image_url": str(image_url or "").strip(),
+        "currency": str(currency or "BHD").upper(),
     }
     if price is None:
         result["error"] = (
-            "نون لم يُرجع بيانات المنتج من واجهة الكتالوج، وصفحة HTML لم تعرض السعر."
-            if is_noon and not html_text
-            else "تعذّر استخراج السعر تلقائياً من صفحة المتجر"
+            "تعذّر تحميل بيانات المنتج بعد محاولة قراءة HTML وتشغيل الصفحة. قد يكون المتجر حاجباً طلبات السيرفر أو يحتاج طريقة وصول مختلفة."
+            if not html_text
+            else "تم تحميل الصفحة لكن لم يمكن تحديد سعر المنتج بدقة."
         )
     else:
         result["price"] = round(float(price), 3)
     if noon_data and noon_data.get("source"):
         result["source"] = noon_data["source"]
+    elif needs_render and title_extracted:
+        result["source"] = "rendered_page"
     return result
-
 
 def send_target_telegram_alert(chat_id: str, message_html: str) -> bool:
     target_chat = (chat_id or "").strip()
@@ -2048,7 +2322,7 @@ async def api_targets_preview(request: Request):
     if not _validate_public_product_url(raw_url):
         return JSONResponse(status_code=400, content={"ok": False, "error": "رابط غير صالح — يجب أن يبدأ بـ http:// أو https://"})
 
-    scraped = scrape_product_from_url(raw_url)
+    scraped = await run_in_threadpool(scrape_product_from_url, raw_url)
     return {
         "ok": True,
         "price_found": bool(scraped.get("ok")),
@@ -2127,7 +2401,7 @@ async def api_targets_add(request: Request):
                     },
                 )
 
-        scraped = scrape_product_from_url(raw_url)
+        scraped = await run_in_threadpool(scrape_product_from_url, raw_url)
         now = time.time()
         store_name = str(scraped.get("store_name") or _detect_store_name_from_url(raw_url))
         prod_title = str(scraped.get("product_title") or "").strip()[:180]
