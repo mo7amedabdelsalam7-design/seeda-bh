@@ -30,3 +30,4 @@ typing-extensions==4.16.0
 urllib3==2.8.0
 uvicorn==0.54.0
 Pillow
+curl_cffi>=0.11,<1

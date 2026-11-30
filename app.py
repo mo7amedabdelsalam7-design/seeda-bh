@@ -653,6 +653,276 @@ def _fetch_product_html(target: str, headers: dict[str, str]) -> tuple[str, str]
     raise ValueError("عدد كبير من التحويلات")
 
 
+
+def _noon_market_from_url(parsed: Any) -> tuple[str, str, str, str, str, str]:
+    """Return (locale_path, country_code, language, currency, slug, sku) for Noon URLs."""
+    parts = [x for x in (parsed.path or "").split("/") if x]
+    locale_path = parts[0].lower() if parts else "bahrain-ar"
+    locale_match = re.fullmatch(r"(bahrain|uae|saudi|egypt|kuwait|oman|qatar)-(ar|en)", locale_path)
+    if not locale_match:
+        return "", "", "", "", "", ""
+
+    country_name, language = locale_match.groups()
+    country_map = {
+        "bahrain": ("bh", "BHD"),
+        "uae": ("ae", "AED"),
+        "saudi": ("sa", "SAR"),
+        "egypt": ("eg", "EGP"),
+        "kuwait": ("kw", "KWD"),
+        "oman": ("om", "OMR"),
+        "qatar": ("qa", "QAR"),
+    }
+    country_code, currency = country_map[country_name]
+    sku = ""
+    slug = ""
+    if len(parts) >= 4 and parts[-1].lower() == "p":
+        sku = parts[-2]
+        slug = parts[-3]
+    if not re.fullmatch(r"[A-Za-z0-9]{8,32}", sku):
+        sku = ""
+    return locale_path, country_code, language, currency, slug, sku
+
+
+def _extract_noon_product_fields(
+    payload: Any,
+    sku: str,
+    offer_code: str,
+    default_currency: str,
+) -> Optional[dict[str, Any]]:
+    """Normalize the public Noon product-detail JSON response."""
+    def find_product(node: Any, depth: int = 0) -> Optional[dict[str, Any]]:
+        if depth > 10:
+            return None
+        if isinstance(node, list):
+            for child in node:
+                found = find_product(child, depth + 1)
+                if found:
+                    return found
+            return None
+        if not isinstance(node, dict):
+            return None
+
+        product_keys = {
+            "product_title", "image_urls", "variants", "sku",
+            "product", "offers", "name", "title",
+        }
+        if any(k in node for k in ("product_title", "image_urls")) or (
+            "variants" in node and ("sku" in node or "name" in node)
+        ):
+            return node
+
+        # Prefer explicit response wrappers before recursively scanning the rest.
+        for key in ("product", "data", "result", "payload"):
+            if key in node:
+                found = find_product(node.get(key), depth + 1)
+                if found:
+                    return found
+
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = find_product(value, depth + 1)
+                if found:
+                    return found
+        return None
+
+    product = find_product(payload)
+    if not product:
+        return None
+
+    raw_title = (
+        product.get("product_title")
+        or product.get("name")
+        or product.get("title")
+        or product.get("display_name")
+    )
+    title = html.unescape(str(raw_title).strip())[:180] if raw_title else ""
+
+    raw_images = (
+        product.get("image_urls")
+        or product.get("images")
+        or product.get("image_url")
+        or product.get("image")
+        or product.get("thumbnail")
+    )
+    image_url = _normalize_extracted_image_url(raw_images, "https://www.noon.com/") or ""
+
+    variants = product.get("variants") or []
+    if isinstance(variants, dict):
+        variants = [variants]
+    if not isinstance(variants, list):
+        variants = []
+
+    offers: list[dict[str, Any]] = []
+    matching_offers: list[dict[str, Any]] = []
+    for variant in variants:
+        if not isinstance(variant, dict):
+            continue
+        variant_sku = str(variant.get("sku") or variant.get("catalog_sku") or "").strip()
+        variant_offers = variant.get("offers") or []
+        if isinstance(variant_offers, dict):
+            variant_offers = [variant_offers]
+        if not isinstance(variant_offers, list):
+            continue
+        for offer in variant_offers:
+            if not isinstance(offer, dict):
+                continue
+            offers.append(offer)
+            if offer_code and str(offer.get("offer_code") or "").strip() == offer_code:
+                matching_offers.append(offer)
+            elif sku and variant_sku and variant_sku.upper() == sku.upper():
+                matching_offers.append(offer)
+
+    # Some storefront responses place the Buy Box offer directly on the product.
+    direct_offers = product.get("offers") or product.get("buying_options") or []
+    if isinstance(direct_offers, dict):
+        direct_offers = [direct_offers]
+    if isinstance(direct_offers, list):
+        offers.extend(x for x in direct_offers if isinstance(x, dict))
+
+    chosen_offer = (
+        next((x for x in matching_offers if x.get("is_buyable") is not False), None)
+        or next((x for x in offers if x.get("is_buyable") is True), None)
+        or next(iter(matching_offers), None)
+        or next(iter(offers), None)
+    )
+
+    price = None
+    currency = default_currency
+    if chosen_offer:
+        # Noon uses sale_price for the current selling price; price is the list/was price.
+        price = _parse_price_number(chosen_offer.get("sale_price"))
+        if price is None:
+            price = _parse_price_number(chosen_offer.get("price"))
+        currency = str(
+            chosen_offer.get("currency")
+            or chosen_offer.get("priceCurrency")
+            or product.get("currency")
+            or default_currency
+        ).strip().upper()
+
+    if price is None:
+        price = _parse_price_number(product.get("sale_price"))
+    if price is None:
+        price = _parse_price_number(product.get("price"))
+
+    if not title and not image_url and price is None:
+        return None
+
+    return {
+        "product_title": title,
+        "title_extracted": bool(title),
+        "image_url": image_url,
+        "price": price,
+        "currency": currency or default_currency,
+    }
+
+
+def _fetch_noon_product_data(raw_url: str, parsed: Any) -> Optional[dict[str, Any]]:
+    """
+    Fetch Noon product details from its storefront JSON endpoint.
+    Noon renders much of its product page client-side, so HTML meta tags alone
+    are not a dependable source for title, image and live price.
+    """
+    locale_path, country_code, language, currency, slug, sku = _noon_market_from_url(parsed)
+    if not sku:
+        return None
+
+    try:
+        from curl_cffi import requests as c_req, CurlOpt
+
+        # Pin the fixed Noon host to a public IP and keep one browser-like session
+        # so the storefront warm-up cookies are reused by the JSON request.
+        vetted_addresses = _public_product_addresses("https://www.noon.com/")
+        if not vetted_addresses:
+            logging.warning("Noon product lookup blocked: Noon host did not resolve to a public address")
+            return None
+        ip = next((address for address in vetted_addresses if ":" not in address), vetted_addresses[0])
+        curl_options = {
+            CurlOpt.RESOLVE: [f"www.noon.com:443:{ip}".encode()],
+            CurlOpt.PROXY: b"",
+        }
+
+        with c_req.Session(trust_env=False, curl_options=curl_options) as session:
+            browser_headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": f"{language}-{country_code},ar;q=0.9,en;q=0.8",
+            }
+            try:
+                # Warm up the exact storefront page first; this seeds Noon/Akamai cookies.
+                session.get(
+                    raw_url,
+                    headers=browser_headers,
+                    impersonate="chrome124",
+                    timeout=16,
+                    allow_redirects=False,
+                )
+            except Exception as warm_exc:
+                logging.info("Noon storefront warm-up did not complete: %s", type(warm_exc).__name__)
+
+            api_headers = {
+                "Accept": "application/json",
+                "x-locale": f"{language}-{country_code}",
+                "x-mp-country": country_code,
+                "Referer": f"https://www.noon.com/{locale_path}/",
+            }
+            encoded_sku = quote(sku, safe="")
+            encoded_slug = quote(slug, safe="-")
+            api_urls = [
+                f"https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/product/{encoded_sku}",
+                f"https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v1/u/{encoded_sku}/p",
+            ]
+            if encoded_slug:
+                api_urls.append(
+                    f"https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v1/u/{encoded_slug}/{encoded_sku}/p"
+                )
+
+            offer_code = ""
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+                if key.lower() == "o":
+                    offer_code = value.strip()
+                    break
+
+            for api_url in api_urls:
+                try:
+                    response = session.get(
+                        api_url,
+                        headers=api_headers,
+                        impersonate="chrome124",
+                        timeout=16,
+                        allow_redirects=False,
+                    )
+                    if response.status_code != 200:
+                        logging.info("Noon product endpoint returned HTTP %s", response.status_code)
+                        continue
+                    try:
+                        payload = response.json()
+                    except Exception:
+                        continue
+                    normalized = _extract_noon_product_fields(
+                        payload,
+                        sku=sku,
+                        offer_code=offer_code,
+                        default_currency=currency,
+                    )
+                    if normalized and (
+                        normalized.get("product_title")
+                        or normalized.get("image_url")
+                        or normalized.get("price") is not None
+                    ):
+                        normalized["store_name"] = "نون البحرين" if country_code == "bh" else "نون"
+                        normalized["source"] = "noon_catalog_api"
+                        return normalized
+                except Exception as api_exc:
+                    logging.info("Noon product endpoint request failed: %s", type(api_exc).__name__)
+                    continue
+    except ImportError:
+        logging.warning("curl_cffi is not installed; Noon JSON product lookup is unavailable")
+    except Exception as exc:
+        logging.warning("Noon product lookup failed: %s", type(exc).__name__)
+    return None
+
+
 def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
     target = (raw_url or "").strip()
     if target.startswith("//"):
@@ -663,7 +933,32 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
             raise ValueError()
     except ValueError:
         return {"ok": False, "error": "رابط غير صالح — يجب أن يبدأ بـ http:// أو https://"}
+
     store_name = _detect_store_name_from_url(target)
+    host = (parsed.hostname or "").lower()
+    is_noon = host == "noon.com" or host.endswith(".noon.com")
+    if is_noon and "bahrain-" in (parsed.path or "").lower():
+        store_name = "نون البحرين"
+    noon_data = _fetch_noon_product_data(target, parsed) if is_noon else None
+
+    # If Noon returns the complete structured product record, avoid scraping its
+    # JavaScript-rendered HTML page entirely.
+    if noon_data:
+        noon_title = str(noon_data.get("product_title") or "").strip()
+        noon_image = str(noon_data.get("image_url") or "").strip()
+        noon_price = noon_data.get("price")
+        if noon_title and noon_image and noon_price is not None:
+            return {
+                "ok": True,
+                "store_name": noon_data.get("store_name") or store_name,
+                "product_title": noon_title,
+                "title_extracted": True,
+                "image_url": noon_image,
+                "price": round(float(noon_price), 3),
+                "currency": str(noon_data.get("currency") or "BHD"),
+                "source": "noon_catalog_api",
+            }
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "ar-BH,ar;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -671,22 +966,69 @@ def scrape_product_from_url(raw_url: str) -> dict[str, Any]:
     }
     try:
         html_text, final_url = _fetch_product_html(target, headers)
-    except (requests.RequestException, urllib3.exceptions.HTTPError, ValueError, OSError):
-        return {"ok": False, "store_name": store_name, "error": "تعذّر الوصول للصفحة أو الرابط غير مسموح"}
-    if not html_text:
-        return {"ok": False, "store_name": store_name, "error": "الصفحة فارغة أو محجوبة مؤقتاً"}
-    ld_title, ld_price, ld_curr, ld_image = _extract_from_json_ld(html_text, final_url)
-    meta_title, meta_price, meta_curr, meta_image = _extract_meta_title_price_image(html_text, final_url)
-    dom_price, dom_curr = _extract_dom_price_fallback(html_text)
-    title = ld_title or meta_title or (parsed.path.strip("/").split("/")[-1].replace("-", " ")[:120] or store_name)
-    price = ld_price if ld_price is not None else (meta_price if meta_price is not None else dom_price)
-    curr = (ld_curr or meta_curr if ld_price is not None else meta_curr if meta_price is not None else dom_curr)
-    currency = curr or ("BHD" if ".bh" in (parsed.hostname or "").lower() or "bahrain" in target.lower() else "USD")
-    result = {"ok": price is not None, "store_name": store_name, "product_title": title, "title_extracted": bool(ld_title or meta_title), "image_url": ld_image or meta_image or "", "currency": currency}
+    except (requests.RequestException, urllib3.exceptions.HTTPError, ValueError, OSError) as exc:
+        logging.warning("Product page fetch failed for %s: %s", host, type(exc).__name__)
+        html_text, final_url = "", target
+
+    ld_title, ld_price, ld_curr, ld_image = (None, None, None, None)
+    meta_title, meta_price, meta_curr, meta_image = (None, None, None, None)
+    dom_price, dom_curr = (None, None)
+    if html_text:
+        ld_title, ld_price, ld_curr, ld_image = _extract_from_json_ld(html_text, final_url)
+        meta_title, meta_price, meta_curr, meta_image = _extract_meta_title_price_image(html_text, final_url)
+        dom_price, dom_curr = _extract_dom_price_fallback(html_text)
+
+    title = (
+        (noon_data or {}).get("product_title")
+        or ld_title
+        or meta_title
+        or (parsed.path.strip("/").split("/")[-3].replace("-", " ")[:120] if is_noon and len([x for x in parsed.path.split("/") if x]) >= 3 else parsed.path.strip("/").split("/")[-1].replace("-", " ")[:120])
+        or store_name
+    )
+    image_url = (
+        (noon_data or {}).get("image_url")
+        or ld_image
+        or meta_image
+        or ""
+    )
+    price = (
+        (noon_data or {}).get("price")
+        if (noon_data or {}).get("price") is not None
+        else ld_price if ld_price is not None
+        else meta_price if meta_price is not None
+        else dom_price
+    )
+    currency = (
+        (noon_data or {}).get("currency")
+        or ld_curr
+        or meta_curr
+        or dom_curr
+        or ("BHD" if is_noon and "bahrain-" in (parsed.path or "").lower() else "BHD" if ".bh" in host or "bahrain" in target.lower() else "USD")
+    )
+    title_extracted = bool(
+        (noon_data or {}).get("title_extracted")
+        or ld_title
+        or meta_title
+    )
+
+    result = {
+        "ok": price is not None,
+        "store_name": (noon_data or {}).get("store_name") or store_name,
+        "product_title": title,
+        "title_extracted": title_extracted,
+        "image_url": image_url,
+        "currency": currency,
+    }
     if price is None:
-        result["error"] = "تعذّر استخراج السعر تلقائياً من صفحة المتجر"
+        result["error"] = (
+            "نون لم يُرجع بيانات المنتج من واجهة الكتالوج، وصفحة HTML لم تعرض السعر."
+            if is_noon and not html_text
+            else "تعذّر استخراج السعر تلقائياً من صفحة المتجر"
+        )
     else:
         result["price"] = round(float(price), 3)
+    if noon_data and noon_data.get("source"):
+        result["source"] = noon_data["source"]
     return result
 
 
@@ -1791,9 +2133,18 @@ async def api_targets_add(request: Request):
         prod_title = str(scraped.get("product_title") or "").strip()[:180]
         prod_image = str(scraped.get("image_url") or "").strip()
         if not scraped.get("title_extracted") or not prod_title or not prod_image:
+            logging.warning(
+                "Target product extraction rejected: host=%s source=%s title_extracted=%s image_found=%s reason=%s",
+                parsed.hostname or "",
+                scraped.get("source") or "html_fallback",
+                bool(scraped.get("title_extracted")),
+                bool(prod_image),
+                str(scraped.get("error") or "missing title/image")[:180],
+            )
             return JSONResponse(status_code=422, content={
                 "ok": False,
                 "error": "تعذّر جلب اسم المنتج أو صورته من المتجر. تأكد من رابط صفحة المنتج وحاول مرة أخرى. لم تتم الإضافة.",
+                "details": str(scraped.get("error") or "لم يُرجع المتجر بيانات المنتج المطلوبة")[:240],
             })
         curr_price = float(scraped["price"]) if scraped.get("ok") and scraped.get("price") is not None else None
         curr_code = str(scraped.get("currency") or "BHD")
