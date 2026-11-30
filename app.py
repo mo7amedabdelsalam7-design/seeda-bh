@@ -2368,6 +2368,9 @@ async def api_targets_add(request: Request):
     if not _validate_public_product_url(raw_url):
         return JSONResponse(status_code=400, content={"ok": False, "error": "يرجى إدخال رابط منتج صحيح يبدأ بـ http:// أو https://"})
 
+    # Parse the already-validated URL before using its hostname in diagnostics.
+    parsed = urlparse(raw_url)
+
     notify_on = str(payload.get("notify_on") or "any_change").strip()
     if notify_on not in {"any_change", "drop_only"}:
         notify_on = "any_change"
