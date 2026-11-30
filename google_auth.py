@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import html
 import os
+from pathlib import Path
 import secrets
 import sqlite3
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -13,7 +14,31 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
-DB_PATH = os.getenv("DB_PATH", "bahrain_deals.db")
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv_if_present() -> None:
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_dotenv_if_present()
+
+_default_db = str(BASE_DIR / "bahrain_deals.db")
+DB_PATH = os.getenv("DB_PATH", _default_db)
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
@@ -53,6 +78,10 @@ class DBConn:
     def commit(self):
         self.conn.commit()
 
+    def rollback(self):
+        """Roll back the active transaction for either SQLite or PostgreSQL."""
+        self.conn.rollback()
+
     def close(self):
         self.conn.close()
 
@@ -73,6 +102,11 @@ class DBCursor:
     def execute(self, sql: str, params=()):
         self.cur.execute(self._adapt_sql(sql), params)
         return self
+
+    @property
+    def rowcount(self) -> int:
+        """Expose the affected-row count consistently across DB backends."""
+        return int(self.cur.rowcount)
 
     def fetchone(self):
         row = self.cur.fetchone()

@@ -330,6 +330,11 @@ TARGET_BOT_USERNAME = (os.environ.get("TARGET_WATCHER_BOT_USERNAME", "").strip()
 # Admin alerts only; never a fallback for customers' private alerts.
 DEFAULT_TELEGRAM_CHAT_ID = os.environ.get("TARGET_WATCHER_DEFAULT_CHAT_ID", "5462877980").strip()
 TG_WEBHOOK_SECRET = os.environ.get("TARGET_WATCHER_WEBHOOK_SECRET", "").strip()
+TELEGRAM_LINK_SIGNING_KEY = (
+    os.environ.get("TARGET_WATCHER_LINK_SIGNING_KEY", "").strip()
+    or os.environ.get("SECRET_KEY", "").strip()
+    or TARGET_BOT_TOKEN
+)
 _BOT_USERNAME_CACHE: Optional[str] = TARGET_BOT_USERNAME or None
 _TG_POLL_OFFSET = 0
 _TG_LAST_POLL_WARNING = 0.0
@@ -803,30 +808,96 @@ def _save_telegram_link(conn, uid, chat_id, username="", first_name=""):
     cur.execute(_sql(conn, "DELETE FROM telegram_link_challenges WHERE user_id = ?"), (uid,))
 
 
-def _process_telegram_update(upd: dict[str, Any]) -> int:
+def _create_telegram_link_payload(user_id: int, ttl_seconds: int = 1800) -> str:
+    """Create a short-lived, signed Telegram deep-link payload without relying on a pending DB row."""
+    uid = int(user_id)
+    expires_at = int(time.time()) + max(300, min(int(ttl_seconds), 3600))
+    nonce = secrets.token_urlsafe(6)  # 8 URL-safe characters
+    signed_data = f"v1:{uid}:{expires_at}:{nonce}"
+    signature = hmac.new(
+        TELEGRAM_LINK_SIGNING_KEY.encode("utf-8"), signed_data.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:24]
+    return f"{uid}_{expires_at}_{nonce}_{signature}"
+
+
+def _verify_telegram_link_payload(payload: str) -> tuple[Optional[dict[str, Any]], str]:
+    match = re.fullmatch(r"(\d{1,12})_(\d{10})_([A-Za-z0-9_-]{8,12})_([a-f0-9]{24})", str(payload or ""))
+    if not match or not TELEGRAM_LINK_SIGNING_KEY:
+        return None, "invalid"
+    uid = int(match.group(1))
+    expires_at = int(match.group(2))
+    nonce = match.group(3)
+    supplied_signature = match.group(4)
+    now = int(time.time())
+    if expires_at <= now:
+        return None, "expired"
+    if expires_at > now + 3600:
+        return None, "invalid"
+    signed_data = f"v1:{uid}:{expires_at}:{nonce}"
+    expected_signature = hmac.new(
+        TELEGRAM_LINK_SIGNING_KEY.encode("utf-8"), signed_data.encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:24]
+    if not hmac.compare_digest(supplied_signature, expected_signature):
+        return None, "invalid"
+    return {"user_id": uid, "expires_at": expires_at, "nonce": nonce}, ""
+
+
+def _process_telegram_update(upd: dict[str, Any]) -> Optional[int]:
     msg = upd.get("message") or {}
     chat, sender = msg.get("chat") or {}, msg.get("from") or {}
-    chat_id = str(chat.get("id") or "")
+    chat_id = str(chat.get("id") or "").strip()
     if chat.get("type") != "private" or not chat_id:
         return 0
     text = str(msg.get("text") or "").strip()
-    m = re.fullmatch(r"/(?:start|link)(?:@\w+)?\s+link_([A-Za-z0-9_-]{20,48})", text, re.I)
+    m = re.fullmatch(r"/(?:start|link)(?:@\w+)?\s+link_([A-Za-z0-9_-]{20,64})", text, re.I)
     if m:
+        link_data, reason = _verify_telegram_link_payload(m.group(1))
+        if not link_data:
+            logging.getLogger("seeda.telegram").warning("Telegram deep-link rejected: %s", reason)
+            if reason == "expired":
+                reply = "انتهت مدة رابط الربط. ارجع لصفحة الاستهداف واضغط ربط تيليجرام للحصول على رابط جديد."
+            else:
+                reply = "رمز الربط غير صحيح. ارجع لصفحة الاستهداف واضغط ربط تيليجرام للحصول على رابط جديد."
+            send_target_telegram_alert(chat_id, reply)
+            return 0
+
         conn = get_db()
         try:
             cur = conn.cursor()
-            cur.execute(_sql(conn, "SELECT user_id FROM telegram_link_challenges WHERE kind = 'deep' AND token = ? AND expires_at > ?"), (m.group(1), time.time()))
-            row = _row_to_dict(cur.fetchone())
-            if not row:
-                send_target_telegram_alert(chat_id, "انتهت صلاحية الرابط. افتح موقع صيدة واطلب رابطاً جديداً.")
-                return 0
-            uid = int(row["user_id"])
-            cur.execute(_sql(conn, "DELETE FROM telegram_link_challenges WHERE user_id = ? AND kind = 'deep' AND token = ? AND expires_at > ?"), (uid, m.group(1), time.time()))
+            now = time.time()
+            # Used nonces are stored in the shared database, so the link remains one-time
+            # even if the web process restarts or the polling thread moves between workers.
+            cur.execute(_sql(conn, "DELETE FROM telegram_link_used_tokens WHERE expires_at < ?"), (now,))
+            cur.execute(
+                _sql(conn, """INSERT INTO telegram_link_used_tokens (nonce, user_id, used_at, expires_at)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(nonce) DO NOTHING"""),
+                (link_data["nonce"], link_data["user_id"], now, float(link_data["expires_at"])),
+            )
             if cur.rowcount != 1:
                 conn.rollback()
+                send_target_telegram_alert(chat_id, "تم استخدام رابط الربط من قبل. ارجع للموقع واطلب رابطاً جديداً إذا كنت تريد إعادة الربط.")
                 return 0
-            _save_telegram_link(conn, uid, chat_id, str(sender.get("username") or ""), str(sender.get("first_name") or ""))
+            _save_telegram_link(
+                conn,
+                int(link_data["user_id"]),
+                chat_id,
+                str(sender.get("username") or ""),
+                str(sender.get("first_name") or ""),
+            )
             conn.commit()
+            logging.getLogger("seeda.telegram").info(
+                "Telegram account linked successfully for user_id=%s", int(link_data["user_id"])
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logging.getLogger("seeda.telegram").exception("Telegram account linking failed")
+            send_target_telegram_alert(chat_id, "تعذر إكمال الربط بسبب مشكلة مؤقتة في قاعدة البيانات. سنعيد محاولة معالجة الطلب تلقائياً، ويمكنك إبقاء هذه المحادثة مفتوحة.")
+            # None means a transient processing failure. The polling loop must NOT
+            # advance Telegram's update offset, so Telegram can deliver this update again.
+            return None
         finally:
             conn.close()
         send_target_telegram_alert(chat_id, "✅ <b>تم ربط حسابك في صيدة البحرين بنجاح!</b>\nستصلك تنبيهات الأسعار هنا مباشرة 🎯")
@@ -862,7 +933,12 @@ def sync_telegram_bot_links() -> int:
             _TG_CONNECTION_STATE = "ok"
             _TG_LAST_POLL_OK = time.time()
             for upd in resp.json().get("result") or []:
-                count += _process_telegram_update(upd)
+                processed = _process_telegram_update(upd)
+                if processed is None:
+                    _TG_CONNECTION_STATE = "processing_error"
+                    # Keep this update unacknowledged. The next poll retries it.
+                    break
+                count += processed
                 _TG_POLL_OFFSET = max(_TG_POLL_OFFSET, int(upd.get("update_id") or 0) + 1)
         else:
             if resp.status_code == 409:
@@ -1319,6 +1395,14 @@ def ensure_db_ready():
             )
         """)
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_link_used_tokens (
+                nonce TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                used_at DOUBLE PRECISION NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL
+            )
+        """)
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS watched_targets (
                 id SERIAL PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -1377,6 +1461,14 @@ def ensure_db_ready():
             )
         """)
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_link_used_tokens (
+                nonce TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                used_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS watched_targets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -1424,6 +1516,7 @@ def ensure_db_ready():
 
     cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_targets_user_active ON watched_targets(user_id, is_active)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_price_logs_target_time ON watched_price_logs(target_id, checked_at)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_telegram_link_used_expiry ON telegram_link_used_tokens(expires_at)")
     conn.commit()
     conn.close()
 
@@ -1495,13 +1588,9 @@ def api_telegram_status(request: Request, sync: int = 0):
     try:
         link_info = _get_linked_telegram_for_user(conn, user_id)
         if bot_username and TARGET_BOT_TOKEN and not link_info.get("telegram_chat_id"):
-            cur = conn.cursor()
-            cur.execute(_sql(conn, "SELECT token FROM telegram_link_challenges WHERE user_id = ? AND kind = 'deep' AND expires_at > ?"), (user_id, time.time()))
-            token = _row_to_dict(cur.fetchone()).get("token")
-            if not token:
-                token = secrets.token_urlsafe(24)
-                _telegram_challenge(conn, user_id, "deep", token, None, 600)
-                conn.commit()
+            # A signed payload avoids false "expired" responses caused by a missing
+            # challenge row on a different worker or after a process restart.
+            token = _create_telegram_link_payload(user_id, ttl_seconds=1800)
             deep_link = f"https://t.me/{bot_username}?start=link_{token}"
             link_command = f"/start link_{token}"
     finally:
@@ -1518,6 +1607,8 @@ def api_telegram_status(request: Request, sync: int = 0):
         "deep_link": deep_link,
         "link_command": link_command,
         "connection_state": ("webhook" if TG_WEBHOOK_SECRET else _TG_CONNECTION_STATE) if TARGET_BOT_TOKEN else "missing_token",
+        "last_poll_at": _TG_LAST_POLL_OK or None,
+        "poll_age_seconds": int(max(0, time.time() - _TG_LAST_POLL_OK)) if _TG_LAST_POLL_OK else None,
     })
 
 
