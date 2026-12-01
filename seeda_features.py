@@ -10,6 +10,7 @@ import secrets
 import time
 import threading
 from collections import deque
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from urllib.parse import quote, urlsplit
 from xml.sax.saxutils import escape as xml_escape
@@ -19,7 +20,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 A = None
 LOG = logging.getLogger('seeda.features')
-PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').rstrip('/')
+PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
+RELEASE = '4.2'
 
 
 def e(value):
@@ -246,6 +248,21 @@ def score_history(prices, current):
     return {'count':len(vals),'score':score,'label':'سعر ممتاز تاريخياً' if score>=75 else 'سعر جيد' if score>=60 else 'سعر قريب من المعتاد' if score>=40 else 'أعلى من الأسعار المعتادة','low':round(lo,3),'high':round(hi,3),'average':round(avg,3)}
 
 
+def catalog_age(value):
+    try:
+        if isinstance(value, datetime):
+            ts=(value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        else:
+            try: ts=float(value)
+            except (TypeError,ValueError):
+                dt=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+                ts=(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        if not math.isfinite(ts) or ts<=0: return None
+        if ts>1e12: ts/=1000
+        return round(max(0,time.time()-ts)/3600,1)
+    except (TypeError,ValueError,OverflowError,OSError): return None
+
+
 def search_catalog(query, budget=None, limit=30):
     words = [w for w in re.findall(r'[\w]+',str(query).lower(),re.UNICODE) if len(w)>=2][:8]
     if not words:
@@ -262,15 +279,15 @@ def search_catalog(query, budget=None, limit=30):
         rows = cur.fetchall()
     for row in rows:
         row['store_label'] = A.STORE_META.get(row.get('store'),{}).get('label',row.get('store'))
-        row['age_hours'] = round(max(0,time.time()-float(row.get('updated_at') or 0))/3600,1)
+        row['age_hours'] = catalog_age(row.get('updated_at'))
     return rows
 
 
 # Arabic intent parser and grouped synonyms: all meaningful concepts must match,
 # but alternative terms within a concept can match English or Arabic catalog names.
 ASSISTANT_ALIASES = {
-    'phone': ('phone','smartphone','mobile','galaxy','iphone','موبايل','هاتف','جوال'),
-    'laptop': ('laptop','notebook','macbook','لابتوب','لاب توب','حاسوب محمول'),
+    'phone': ('phone','smartphone','mobile','galaxy','iphone','موبايل','موبيل','هاتف','جوال','تليفون','تلفون','هواتف'),
+    'laptop': ('laptop','notebook','macbook','لابتوب','لاب توب','لاب','حاسوب محمول'),
     'samsung': ('samsung','سامسونج','سامسونغ'), 'iphone': ('iphone','ايفون','آيفون'),
     'galaxy': ('galaxy','جالكسي','جالاكسي','جالكسي'), 'lenovo': ('lenovo','لينوفو'),
     'apple': ('apple','ابل','أبل'), 'airpods': ('airpods','ايربودز','إيربودز'),
@@ -293,7 +310,7 @@ def assistant_search(question):
     budget=number(m.group(1)) if m else None
     if m: q=q[:m.start()]+' '+q[m.end():]
     q=q.replace('لاب توب','لابتوب')
-    stop=set('عايز عاوز عايزه عاوزه اريد ابغي ابي افضل ارخص احسن عروض عرض خصومات خصم صيدات صيده منتج منتجات مناسب مناسبه في من بحدود حدود دينار بحريني البحرين بميزانيه ميزانيه سعر اسعار بكم ابحث عن لي ممكن ايه شراء اشتري ابي عندكم موجود متوفر هل ما هو هي جديد جديده best find cheap cheapest for a the bhd bd deals offers'.split())
+    stop=set('عايز عاوز عايزه عاوزه عايزين عاوزين محتاج محتاجه اريد ابغي ابي افضل ارخص احسن عروض عرض خصومات خصم صيدات صيده منتج منتجات مناسب مناسبه في من بحدود حدود دينار بحريني البحرين بميزانيه ميزانيه سعر اسعار بكم ابحث عن لي ممكن ايه شراء اشتري ابي عندكم موجود متوفر هل ما هو هي جديد جديده كويس كويسه حلو حلوه ليه ليك لو سمحت بالله ممكن يكون حدود سعره سعرها افضلهم best find cheap cheapest for a the bhd bd deals offers'.split())
     reverse={assistant_normalize(alias):key for key,aliases in ASSISTANT_ALIASES.items() for alias in aliases if ' ' not in alias}
     words=[]
     for word in re.findall(r'[\w]+',q):
@@ -312,7 +329,7 @@ def assistant_catalog(question, limit=12):
     with database() as (conn,cur):
         params=[]; conditions=['COALESCE(in_stock,1)=1','current_price>0']
         for group in groups:
-            conditions.append('('+' OR '.join("LOWER(name) LIKE ? ESCAPE '!'" for _ in group)+')')
+            conditions.append('('+' OR '.join("LOWER(COALESCE(name,'') || ' ' || COALESCE(category,'') || ' ' || COALESCE(sku,'')) LIKE ? ESCAPE '!'" for _ in group)+')')
             params.extend('%'+v.replace('!','!!').replace('%','!%').replace('_','!_')+'%' for v in group)
         if budget is not None: conditions.append('current_price<=?');params.append(budget)
         if 'phone' in words.split() or 'laptop' in words.split() or 'iphone' in words.split():
@@ -323,7 +340,7 @@ def assistant_catalog(question, limit=12):
         rows=cur.fetchall()
     for row in rows:
         row['store_label']=A.STORE_META.get(row.get('store'),{}).get('label',row.get('store'))
-        row['age_hours']=round(max(0,time.time()-float(row.get('updated_at') or 0))/3600,1)
+        row['age_hours']=catalog_age(row.get('updated_at'))
     return words,budget,rows
 
 
@@ -347,12 +364,16 @@ def ai_query(question):
 
 
 def bot_command(chat, text):
-    if not (text.startswith('/') or re.match(r'https?://',text,re.I)):
+    text=str(text or '').strip()
+    link_match=re.search(r'https?://[^\s<>]+',text,re.I)
+    if not (text.startswith('/') or link_match):
         return False
+    if link_match and not text.startswith(('/start','/link','/compare','/price','/drop','/list','/help','/account')):
+        text=link_match.group(0).rstrip('.,،؛')
     if text.startswith('/start') and 'link_' in text:
         return False
     if text.startswith('/start') or text.startswith('/help'):
-        A.send_target_telegram_alert(chat, 'أهلاً بك في صيدة 🎯\nاربط حسابك من صفحة الاستهداف، ثم أرسل رابط منتج مباشرة.\n/list منتجاتك\n/price رقم_المنتج السعر المطلوب\n/drop رقم_المنتج النسبة\n/compare اسم المنتج\n'+e(PUBLIC_BASE+'/targets'))
+        A.send_target_telegram_alert(chat, 'أهلاً بك في صيدة 🎯\nاربط حسابك من صفحة الاستهداف، ثم أرسل رابط منتج مباشرة.\n/list منتجاتك\n/account تحقق من الحساب المرتبط\n/price رقم_المنتج السعر المطلوب\n/drop رقم_المنتج النسبة\n/compare اسم المنتج\n'+e(PUBLIC_BASE+'/targets'))
         return True
     with database() as (conn, cur):
         sql(conn,cur,'SELECT l.user_id,u.email FROM user_telegram_links l JOIN users u ON u.id=l.user_id WHERE l.telegram_chat_id=? LIMIT 2',(chat,))
@@ -361,6 +382,11 @@ def bot_command(chat, text):
             A.send_target_telegram_alert(chat,'اربط حساباً واحداً فقط من صفحة الاستهداف أولاً: '+e(PUBLIC_BASE+'/targets'))
             return True
         uid = int(rows[0]['user_id'])
+        if text.startswith('/account'):
+            sql(conn,cur,'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=?',(uid,))
+            count=int(cur.fetchone()['n'])
+            A.send_target_telegram_alert(chat,'الحساب المرتبط: #'+str(uid)+' • عدد المنتجات: '+str(count)+'\nافتح صفحة الاستهداف وتأكد من تطابق رقم الحساب: '+e(PUBLIC_BASE+'/targets'))
+            return True
         if text.startswith('/list'):
             sql(conn,cur,'SELECT id,product_title,current_price,currency,is_active FROM watched_targets WHERE user_id=? ORDER BY id DESC LIMIT 20',(uid,))
             items = cur.fetchall()
@@ -389,6 +415,10 @@ def bot_command(chat, text):
             A.send_target_telegram_alert(chat,'رابط غير صالح أو غير مسموح.'); return True
         # Lock user row in PG so simultaneous bot additions respect quota.
         sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
+        sql(conn,cur,'SELECT user_id FROM user_telegram_links WHERE telegram_chat_id=? LIMIT 2',(chat,))
+        verified=cur.fetchall()
+        if len(verified)!=1 or int(verified[0]['user_id'])!=uid:
+            A.send_target_telegram_alert(chat,'تغير ربط الحساب. أعد ربط تيليجرام من الموقع ثم حاول مرة أخرى.'); return True
         sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
         exists = cur.fetchone()
         if exists:
@@ -406,7 +436,7 @@ def bot_command(chat, text):
         if not saved: raise RuntimeError('Target insertion was not verified')
         tid=int(saved['id'])
         conn.commit()
-    A.send_target_telegram_alert(chat,'🎯 تم حفظ المنتج في حسابك برقم #'+str(tid)+'. سيتم جلب السعر في دورة الفحص التالية. افتح صفحة الاستهداف بنفس الحساب: '+e(PUBLIC_BASE+'/targets'))
+    A.send_target_telegram_alert(chat,'🎯 تم حفظ المنتج في حسابك برقم #'+str(tid)+' (الحساب #'+str(uid)+'). سيتم جلب السعر في دورة الفحص التالية. افتح صفحة الاستهداف بنفس الحساب: '+e(PUBLIC_BASE+'/targets'))
     return True
 
 
@@ -471,7 +501,7 @@ def catalog_cards(rows):
     for x in rows:
         pic=safe_url(x.get('image_url')) or '/favicon.svg'
         sku=quote(str(x['sku']),safe='')
-        out.append(f'''<article class="deal-card"><div class="deal-thumb"><img loading="lazy" src="{e(pic)}" alt="{e(x['name'])}" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='/favicon.svg'"></div><div class="deal-body"><h3 class="deal-title">{e(x['name'])}</h3><p class="deal-cat">{e(x['store_label'])} • آخر قراءة منذ {x['age_hours']:g} ساعة</p><p class="price-now">{float(x['current_price']):.3f} BHD</p><a class="btn-outline" href="/product/{sku}">التفاصيل وتاريخ السعر</a></div></article>''')
+        out.append(f'''<article class="deal-card"><div class="deal-thumb"><img loading="lazy" src="{e(pic)}" alt="{e(x['name'])}" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='/favicon.svg'"></div><div class="deal-body"><h3 class="deal-title">{e(x['name'])}</h3><p class="deal-cat">{e(x['store_label'])} • آخر قراءة منذ {e(str(x['age_hours'])+' ساعة' if x['age_hours'] is not None else 'وقت غير متاح')}</p><p class="price-now">{float(x['current_price']):.3f} BHD</p><a class="btn-outline" href="/product/{sku}">التفاصيل وتاريخ السعر</a></div></article>''')
     return '<div class="products-grid">'+''.join(out)+'</div>' if out else '<p>لا توجد نتائج. جرّب اسم الموديل بالإنجليزية أو كلمات أقل.</p>'
 
 
@@ -599,12 +629,13 @@ def install(app, module):
         if q:
             try:
                 words,budget,results=assistant_catalog(q,12)
-                summary='بحث عن: '+(words or 'لم يتم تحديد منتج')+ (f' • الميزانية: {budget:g} BHD' if budget else '')
+                summary='بحث عن: '+(words or 'لم يتم تحديد منتج')+ (f' • الميزانية: {budget:g} BHD' if budget else '')+f' • النتائج: {len(results)}'
+                if not results and budget is not None: summary+=' • لا توجد منتجات مطابقة في الكتالوج ضمن هذه الميزانية. جرّب زيادة الميزانية أو تعديل اسم المنتج.'
             except ValueError as exc: summary=str(exc)
             except Exception:
                 LOG.exception('Assistant catalog search failed')
-                summary='تعذر البحث مؤقتاً. حاول مرة أخرى.'
-        body=f'''<section class="hero-showcase" style="margin-bottom:20px"><h1>Saida AI — مساعد التسوق</h1><p>مساعد بحث ذكي قائم على كتالوج صيدة وقواعد الميزانية، وليس نموذج ذكاء اصطناعي توليدي. جرّب: آيفون في حدود 300 دينار.</p><form method="get"><input name="q" required maxlength="300" style="width:min(100%,550px)" value="{e(q)}" placeholder="اسأل عن منتج وميزانية"><button class="btn-primary">ابحث لي</button></form><p>{e(summary)}</p></section>'''
+                summary='تعذر تنفيذ البحث في قاعدة البيانات (SA-42). راجع سجل Render: Assistant catalog search failed.'
+        body=f'''<section class="hero-showcase" style="margin-bottom:20px"><h1>Saida AI — مساعد التسوق</h1><p>مساعد بحث ذكي قائم على كتالوج صيدة وقواعد الميزانية، وليس نموذج ذكاء اصطناعي توليدي. جرّب: آيفون في حدود 300 دينار.</p><form method="get" action="/assistant"><input name="q" required maxlength="300" style="width:min(100%,550px)" value="{e(q)}" placeholder="اسأل عن منتج وميزانية"><button class="btn-primary">ابحث لي</button></form><p>{e(summary)}</p></section>'''
         if ai_enabled():
             body += '<section class="hero-showcase" style="margin-bottom:20px"><h2>بحث بمساعدة الذكاء الاصطناعي</h2><p>اختياري للمستخدم المسجل. يُرسل نص البحث فقط إلى مزود الذكاء الاصطناعي لتحسين الكلمات؛ لا ترسل بيانات شخصية. الأسعار من كتالوج صيدة.</p><form method="post" action="/assistant/ai"><input name="question" maxlength="300" required placeholder="ماذا تريد شراءه؟"><button class="btn-primary">بحث بالذكاء الاصطناعي</button></form></section>'
         return page(request,'مساعد التسوق',body+(catalog_cards(results) if q else ''),'assistant')
@@ -675,18 +706,22 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js="""const CACHE='seeda-v4-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin)e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        js=r"""const CACHE='seeda-v42-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
         return Response(js,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
     def offline():
         return HTMLResponse('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><body style="font-family:sans-serif;background:#151D2E;color:white;padding:32px"><h1>صيدة — لا يوجد اتصال</h1><p>اتصل بالإنترنت لعرض الأسعار المحدثة.</p><a style="color:white" href="/">إعادة المحاولة</a></body></html>')
 
-    @app.get('/robots.txt',include_in_schema=False)
+    @app.get('/seo-check',response_class=HTMLResponse,include_in_schema=False)
+    def seo_check(request:Request):
+        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.2</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
+
+    @app.api_route('/robots.txt',methods=['GET','HEAD'],include_in_schema=False)
     def robots():
         return Response('User-agent: *\nDisallow: /api/\nDisallow: /admin\nDisallow: /targets\nDisallow: /wishlist\nDisallow: /notifications\nDisallow: /offers\nDisallow: /my-used\nDisallow: /auth/\nDisallow: /login\nDisallow: /logout\nDisallow: /register\nSitemap: '+PUBLIC_BASE+'/sitemap.xml\n',media_type='text/plain')
 
-    @app.get('/sitemap.xml',include_in_schema=False)
+    @app.api_route('/sitemap.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap():
         try:
             with database() as (conn,cur):
@@ -700,7 +735,7 @@ def install(app, module):
     def sitemap_urls(urls):
         return Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+''.join('<url><loc>'+xml_escape(PUBLIC_BASE+u)+'</loc></url>' for u in urls)+'</urlset>',media_type='application/xml')
 
-    @app.get('/sitemap-public.xml',include_in_schema=False)
+    @app.api_route('/sitemap-public.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap_public():
         try:
             with database() as (conn,cur):
@@ -710,7 +745,7 @@ def install(app, module):
             ids=[]
         return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/compare','/assistant']+['/used/'+str(x['id']) for x in ids])
 
-    @app.get('/sitemap-products/{n}.xml',include_in_schema=False)
+    @app.api_route('/sitemap-products/{n}.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap_products(n:int):
         if n<1 or n>10000:return Response(status_code=404)
         with database() as (conn,cur):

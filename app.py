@@ -2847,7 +2847,9 @@ async def api_telegram_webhook(request: Request):
         upd = await request.json()
     except Exception:
         return JSONResponse(status_code=400, content={"ok": False})
-    _process_telegram_update(upd)
+    processed = await run_in_threadpool(_process_telegram_update, upd)
+    if processed is None:
+        return JSONResponse(status_code=503, content={"ok":False,"error":"temporary_processing_failure"})
     return {"ok": True}
 
 
@@ -2892,6 +2894,8 @@ def api_targets_list(request: Request):
         "count": len(items),
         "active_count": active_count,
         "max_allowed": MAX_TARGET_PRODUCTS_PER_USER,
+        "account_id": int(user["id"]),
+        "release": sf.RELEASE,
         "items": items,
     }, headers={"Cache-Control":"private, no-store"})
 
@@ -3390,7 +3394,7 @@ def page_targets(request: Request):
             targetItems=data.items||[];
             const quotaEl = document.getElementById('targetsQuotaPill');
             if (quotaEl) {
-                quotaEl.textContent = `${data.active_count} / ${data.max_allowed} منتجات`;
+                quotaEl.textContent = `${data.active_count} / ${data.max_allowed} منتجات • حساب #${data.account_id} • V${data.release}`;
             }
             const grid = document.getElementById('targetsGrid');
             if (!data.items || !data.items.length) {
