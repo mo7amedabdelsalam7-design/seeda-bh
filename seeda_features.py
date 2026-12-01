@@ -348,22 +348,13 @@ def assistant_catalog(question, limit=12):
 
 
 def ai_enabled():
-    return bool(os.getenv('SEEDA_AI_API_KEY','').strip() and os.getenv('SEEDA_AI_MODEL','').strip())
+    # Legacy standalone assistant is retired; all AI uses the floating Gemini chat.
+    return False
 
 
 def ai_query(question):
-    """Optional paid AI: only rewrite search terms. Prices always come from the catalog."""
-    fallback,budget=assistant_search(question)
-    if not ai_enabled(): return fallback,budget,False
-    try:
-        r=A.requests.post('https://api.openai.com/v1/responses', headers={'Authorization':'Bearer '+os.environ['SEEDA_AI_API_KEY']}, json={'model':os.environ['SEEDA_AI_MODEL'],'instructions':'Rewrite the shopping request into concise product search keywords for a Bahrain retail catalog. Include only model, brand, product type and explicit variant terms. Translate common Arabic product words into English if helpful. Do not return prices, URLs, personal data, markdown or explanations. Return at most eight words.','input':str(question)[:300],'max_output_tokens':160,'store':False},timeout=15)
-        if not r.ok:return fallback,budget,False
-        raw=' '.join(str(c.get('text') or '') for item in r.json().get('output',[]) if item.get('type')=='message' for c in item.get('content',[]) if c.get('type')=='output_text')
-        query=' '.join(re.findall(r'[\w]+',raw)[:8])[:160]
-        return (query,budget,True) if query else (fallback,budget,False)
-    except Exception:
-        LOG.warning('Optional AI query rewrite unavailable')
-        return fallback,budget,False
+    words,budget=assistant_search(question)
+    return words,budget,False
 
 
 def telegram_message_text(msg):
