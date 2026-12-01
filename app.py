@@ -1,4 +1,6 @@
 import html
+import sys
+import seeda_features as sf
 import hashlib
 import hmac
 import ipaddress
@@ -1989,6 +1991,12 @@ def _process_telegram_update(upd: dict[str, Any]) -> Optional[int]:
             conn.close()
         send_target_telegram_alert(chat_id, "✅ <b>تم ربط حسابك في صيدة البحرين بنجاح!</b>\nستصلك تنبيهات الأسعار هنا مباشرة 🎯")
         return 1
+    try:
+        if sf.bot_command(chat_id, text):
+            return 0
+    except Exception:
+        logging.exception("Telegram command handling failed")
+        return None
     if text.lower().startswith("/start"):
         send_target_telegram_alert(chat_id, "👋 أهلاً بك في بوت <b>صيدة البحرين</b>!\nلربط حسابك، افتح صفحة الاستهداف في الموقع واضغط زر ربط تيليجرام. إذا لم يتم الربط، انسخ أمر الربط الموجود في الموقع وأرسله هنا.")
     return 0
@@ -1996,6 +2004,8 @@ def _process_telegram_update(upd: dict[str, Any]) -> Optional[int]:
 
 def sync_telegram_bot_links() -> int:
     global _TG_POLL_OFFSET, _TG_LAST_POLL_WARNING, _TG_LAST_POLL_OK, _TG_CONNECTION_STATE, _TG_BOT_VERIFIED_AT
+    if os.getenv("SEEDA_TELEGRAM_POLL", "1") == "0":
+        return 0
     if not TARGET_BOT_TOKEN:
         _TG_CONNECTION_STATE = "missing_token"
         return 0
@@ -2069,7 +2079,14 @@ def run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]:
     if not _MONITOR_LOCK.acquire(blocking=False):
         return {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0, "busy": 1}
     try:
-        return _run_price_monitoring_cycle(user_id)
+        with sf.monitor_lock() as acquired:
+            if not acquired:
+                return {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0, "busy": 1}
+            stats = _run_price_monitoring_cycle(user_id)
+            stats["target_alerts"] += sf.deliver_pending(user_id)
+            if user_id is None:
+                sf.monitor_health(stats)
+            return stats
     finally:
         _MONITOR_LOCK.release()
 
@@ -2088,6 +2105,7 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
     except Exception:
         targets = []
 
+    cycle_cache = {}
     for t in targets:
         stats["targets_checked"] += 1
         t_id = int(t["id"])
@@ -2100,7 +2118,26 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
         chat_id = str(linked_tg.get("telegram_chat_id") or "")
 
         last_price_at = float(t.get("last_price_at") or 0)
-        res = scrape_product_from_url(url_str, min_observed_at=last_price_at)
+        conn.commit()  # no long-running DB transaction during network I/O
+        cache_key = (url_str, last_price_at)
+        # Prefer a successful observation already fetched for this exact URL during this cycle.
+        res = cycle_cache.get(cache_key) or cycle_cache.get((url_str, "fresh"))
+        if res is None or (res.get("ok") and float(res.get("observed_at") or 0) <= last_price_at):
+            res = dict(scrape_product_from_url(url_str, min_observed_at=last_price_at))
+            if res.get("ok"):
+                res.setdefault("observed_at", time.time())
+                cycle_cache[(url_str, "fresh")] = res
+            cycle_cache[cache_key] = res
+        cur.execute(_sql(conn,"SELECT watched_targets.*, (SELECT MAX(l.checked_at) FROM watched_price_logs l WHERE l.target_id=watched_targets.id AND l.source_kind='target') AS last_price_at FROM watched_targets WHERE id=? AND user_id=?" + (" FOR UPDATE" if getattr(conn,"kind","")=="pg" else "")),(t_id,u_id))
+        t = _row_to_dict(cur.fetchone())
+        if not t or not t.get("is_active"):
+            conn.commit()
+            continue
+        prev_price = float(t["current_price"]) if t.get("current_price") is not None else None
+        last_notified = float(t["last_notified_price"]) if t.get("last_notified_price") is not None else None
+        notify_on = str(t.get("notify_on") or "any_change")
+        last_price_at = float(t.get("last_price_at") or 0)
+        chat_id = str(_get_linked_telegram_for_user(conn,u_id).get("telegram_chat_id") or "")
         if not res.get("ok") or res.get("price") is None:
             try:
                 refreshed_title = (
@@ -2133,7 +2170,8 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
                 )
                 conn.commit()
             except Exception:
-                pass
+                logging.exception("Target retry update failed for id=%s", t_id)
+                getattr(conn,"conn",conn).rollback()
             continue
 
         new_price = float(res["price"])
@@ -2141,6 +2179,9 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
         observed_at = float(res.get("observed_at") or now)
         status = "catalog" if res.get("source") == "seeda_catalog" else "ok"
         new_observation = not last_price_at or observed_at > last_price_at
+        if last_price_at and observed_at < last_price_at:
+            conn.commit()
+            continue
         curr_code = str(res.get("currency") or t.get("currency") or _infer_currency_from_url(url_str, urlparse(url_str).hostname or ""))
         store_lbl = str(res.get("store_name") or t.get("store_name") or "متجر")
         extracted_title = str(res.get("product_title") or "").strip()
@@ -2166,22 +2207,16 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
                 continue
 
         new_notified_price = last_notified
-        if new_observation and (not t.get("currency") or str(t["currency"]).upper() == curr_code.upper()) and _should_notify_price_change(prev_price, new_price, last_notified, notify_on):
-            assert prev_price is not None
-            diff_val = round(new_price - prev_price, 3)
-            pct_val = round((abs(diff_val) / prev_price) * 100, 1) if prev_price > 0 else 0.0
-            direction_txt = "📉 نزل السعر!" if new_price < prev_price else "📈 تغيّر السعر!"
-            msg_html = (
-                f"🎯 <b>{direction_txt} — قسم الاستهداف</b>\n"
-                f"• <b>المنتج:</b> {html.escape(prod_title)}\n"
-                f"• <b>المتجر:</b> {html.escape(store_lbl)}\n"
-                f"• <b>السعر السابق:</b> {prev_price:.3f} {html.escape(curr_code)}\n"
-                f"• <b>السعر الجديد:</b> <b>{new_price:.3f} {html.escape(curr_code)}</b> ({diff_val:+.3f} / {pct_val}%)\n"
-                f"🔗 <a href=\"{html.escape(url_str)}\">افتح رابط المنتج</a>"
-            )
-            if send_target_telegram_alert(chat_id, msg_html):
-                new_notified_price = new_price
-                stats["target_alerts"] += 1
+        try:
+            if new_observation and sf.should_alert(t, new_price, curr_code):
+                sf.queue_price_alert(conn, cur, t, new_price, curr_code, observed_at, prod_title, store_lbl, prod_image, url_str)
+                new_notified_price = new_price  # recorded in durable outbox; delivery tracked separately
+            if notify_on == "drop_pct" and (not t.get("rule_baseline") or str(t.get("rule_baseline_currency") or "").upper() != curr_code.upper()):
+                cur.execute(_sql(conn, "UPDATE watched_targets SET rule_baseline=?,rule_baseline_currency=? WHERE id=?"), (new_price,curr_code,t_id))
+        except Exception:
+            logging.exception("Target alert queue failed for id=%s", t_id)
+            getattr(conn, "conn", conn).rollback()
+            continue
 
         try:
             cur.execute(
@@ -2200,7 +2235,8 @@ def _run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]
             )
             conn.commit()
         except Exception:
-            pass
+            logging.exception("Target update failed for id=%s", t_id)
+            getattr(conn,"conn",conn).rollback()
 
     try:
         cur.execute(
@@ -2301,12 +2337,11 @@ def _telegram_poll_loop() -> None:
 
 def start_background_monitor() -> None:
     global _MONITOR_THREAD, _TG_POLL_THREAD
-    if _MONITOR_THREAD and _MONITOR_THREAD.is_alive():
-        return
     _MONITOR_STOP_EVENT.clear()
-    _MONITOR_THREAD = threading.Thread(target=_background_monitor_loop, name="seeda-price-monitor", daemon=True)
-    _MONITOR_THREAD.start()
-    if TARGET_BOT_TOKEN and not TG_WEBHOOK_SECRET and not (_TG_POLL_THREAD and _TG_POLL_THREAD.is_alive()):
+    if os.getenv("SEEDA_MONITOR_MODE", "embedded") != "external" and not (_MONITOR_THREAD and _MONITOR_THREAD.is_alive()):
+        _MONITOR_THREAD = threading.Thread(target=_background_monitor_loop, name="seeda-price-monitor", daemon=True)
+        _MONITOR_THREAD.start()
+    if os.getenv("SEEDA_TELEGRAM_POLL", "1") != "0" and TARGET_BOT_TOKEN and not TG_WEBHOOK_SECRET and not (_TG_POLL_THREAD and _TG_POLL_THREAD.is_alive()):
         _TG_POLL_THREAD = threading.Thread(target=_telegram_poll_loop, name="seeda-telegram-poll", daemon=True)
         _TG_POLL_THREAD.start()
 
@@ -2638,6 +2673,7 @@ def ensure_db_ready():
     cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_targets_user_active ON watched_targets(user_id, is_active)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_watched_price_logs_target_time ON watched_price_logs(target_id, checked_at)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_telegram_link_used_expiry ON telegram_link_used_tokens(expires_at)")
+    sf.ensure_schema(conn)
     conn.commit()
     conn.close()
 
@@ -2870,6 +2906,8 @@ async def api_targets_add(request: Request):
     except Exception:
         payload = {}
 
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"ok":False,"error":"طلب غير صالح"})
     raw_url = str(payload.get("product_url") or payload.get("url") or "").strip()
     if raw_url.startswith("//"):
         raw_url = "https:" + raw_url
@@ -2879,9 +2917,12 @@ async def api_targets_add(request: Request):
     # Parse the already-validated URL before using its hostname in diagnostics.
     parsed = urlparse(raw_url)
 
-    notify_on = str(payload.get("notify_on") or "any_change").strip()
-    if notify_on not in {"any_change", "drop_only"}:
-        notify_on = "any_change"
+    if not sf.same_origin(request):
+        return JSONResponse(status_code=403,content={"ok":False,"error":"طلب غير مسموح"})
+    try:
+        notify_on, target_price, target_drop_pct = sf.rule_settings(payload)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok":False,"error":str(exc)})
 
     user_id = int(user["id"])
     conn = get_db()
@@ -2898,7 +2939,7 @@ async def api_targets_add(request: Request):
         )
         existing = cur.fetchone()
         existing_data = _row_to_dict(existing)
-        if not existing:
+        if not existing or not existing_data.get("is_active"):
             cur.execute(
                 _sql(conn, "SELECT COUNT(*) AS cnt FROM watched_targets WHERE user_id = ? AND COALESCE(is_active, 1) = 1"),
                 (user_id,),
@@ -2913,8 +2954,24 @@ async def api_targets_add(request: Request):
                     },
                 )
 
+        conn.commit()  # end the read transaction before the network request
         scraped = await run_in_threadpool(scrape_product_from_url, raw_url, min_observed_at=float(existing_data.get("last_price_at") or 0))
+        # Recheck the quota and linkage after the slow fetch, under a short PG lock.
+        cur.execute(_sql(conn, "SELECT id FROM users WHERE id=?" + (" FOR UPDATE" if getattr(conn,"kind","")=="pg" else "")), (user_id,))
+        linked_tg = _get_linked_telegram_for_user(conn, user_id)
+        tg_chat_id = str(linked_tg.get("telegram_chat_id") or "").strip()
+        if not tg_chat_id:
+            return JSONResponse(status_code=400, content={"ok":False,"error":"اربط حساب تيليجرام أولاً"})
+        cur.execute(_sql(conn, "SELECT watched_targets.*, (SELECT MAX(l.checked_at) FROM watched_price_logs l WHERE l.target_id=watched_targets.id AND l.source_kind='target') AS last_price_at FROM watched_targets WHERE user_id=? AND product_url=?" + (" FOR UPDATE" if getattr(conn,"kind","")=="pg" else "")),(user_id,raw_url))
+        existing = cur.fetchone()
+        existing_data = _row_to_dict(existing)
+        if not existing or not existing_data.get("is_active"):
+            cur.execute(_sql(conn,"SELECT COUNT(*) AS cnt FROM watched_targets WHERE user_id=? AND COALESCE(is_active,1)=1"),(user_id,))
+            if int(_row_to_dict(cur.fetchone()).get("cnt") or 0) >= MAX_TARGET_PRODUCTS_PER_USER:
+                return JSONResponse(status_code=400,content={"ok":False,"error":"وصلت للحد الأقصى للمنتجات المستهدفة"})
         now = time.time()
+        if float(scraped.get("observed_at") or now) < float(existing_data.get("last_price_at") or 0):
+            scraped = {"ok":False,"error":"توجد قراءة أحدث محفوظة"}
         store_name = str(scraped.get("store_name") or _detect_store_name_from_url(raw_url))
         extracted_title = str(scraped.get("product_title") or "").strip()[:180]
         has_real_title = bool(scraped.get("title_extracted") and extracted_title)
@@ -3008,6 +3065,14 @@ async def api_targets_add(request: Request):
                 (t_id, user_id, str(t_id), curr_price, curr_code, observed_at),
             )
 
+        if t_id > 0:
+            # Persist rule and reference price in the same transaction as the target.
+            same_rule = existing_data.get("notify_on") == notify_on and existing_data.get("target_price") == target_price and existing_data.get("target_drop_pct") == target_drop_pct
+            reference = existing_data.get("rule_baseline") if same_rule and existing_data.get("rule_baseline_currency") == curr_code and existing_data.get("rule_baseline") else (curr_price if curr_price is not None else existing_data.get("current_price"))
+            cur.execute(_sql(conn,"UPDATE watched_targets SET target_price=?,target_drop_pct=?,rule_baseline=?,rule_baseline_currency=? WHERE id=? AND user_id=?"), (target_price,target_drop_pct,reference if notify_on=="drop_pct" else None,curr_code if notify_on=="drop_pct" and reference is not None else None,t_id,user_id))
+            if notify_on=="target_price" and curr_price is not None and curr_price<=target_price and (not same_rule or existing_data.get("current_price") is None or float(existing_data["current_price"])>target_price):
+                rule_target={"id":t_id,"user_id":user_id,"notify_on":notify_on,"target_price":target_price,"current_price":None}
+                sf.queue_price_alert(conn,cur,rule_target,curr_price,curr_code,observed_at,prod_title,store_name,prod_image,raw_url)
         conn.commit()
         return {
             "ok": True,
@@ -3156,7 +3221,10 @@ def page_targets(request: Request):
             <select id="targetNotifyMode">
                 <option value="any_change">تنبيه عند أي تغيير في السعر</option>
                 <option value="drop_only">تنبيه عند نزول السعر فقط</option>
+                <option value="target_price">عند الوصول لسعر محدد</option>
+                <option value="drop_pct">عند انخفاض بنسبة محددة</option>
             </select>
+            <input id="targetRuleValue" type="number" min="0.001" step="0.001" placeholder="السعر أو النسبة" style="display:none;width:155px;" />
             <button type="button" id="addTargetBtn" class="btn-primary">+ ابدأ المراقبة</button>
         </div>
 
@@ -3164,11 +3232,16 @@ def page_targets(request: Request):
     </section>
 
     <div class="products-grid" id="targetsGrid"></div>
+    <dialog id="targetSettingsDialog" dir="rtl" style="margin:auto;max-width:95vw;width:400px;background:var(--bg-card);color:var(--text-primary);border:1px solid var(--border-color);border-radius:16px;padding:20px;">
+      <form id="targetSettingsForm" style="display:grid;gap:12px"><h3>إعدادات المراقبة</h3><label>نوع التنبيه<select name="mode"><option value="any_change">أي تغير</option><option value="drop_only">نزول فقط</option><option value="target_price">سعر مستهدف</option><option value="drop_pct">نسبة انخفاض</option></select></label><label>القيمة (سعر أو %)<input name="value" type="number" min="0.001" step="0.001"></label><label><input type="checkbox" name="active"> المراقبة مفعلة</label><p id="targetSettingsError" role="alert"></p><button class="btn-primary">حفظ</button><button type="button" class="btn-outline" onclick="document.getElementById('targetSettingsDialog').close()">إلغاء</button></form>
+    </dialog>
     <section id="targetHistoryPanel" class="hero-showcase" style="display:none; margin-top:20px;">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
             <strong>📊 آخر 30 قراءة للسعر</strong>
             <button type="button" id="closeTargetHistory" class="btn-outline">إغلاق</button>
         </div>
+        <div id="targetInsightSummary" style="margin-top:12px;"></div>
+        <div style="height:200px;"><canvas id="targetTrendChart"></canvas></div>
         <div id="targetHistoryRows" style="margin-top:12px;"></div>
     </section>
     """
@@ -3294,10 +3367,26 @@ def page_targets(request: Request):
             }
         });
 
+        let targetItems = [];
+        let targetTrend = null;
+        const ruleInput = document.getElementById('targetRuleValue');
+        const ruleMode = document.getElementById('targetNotifyMode');
+        function changeRuleVisibility(){ruleInput.style.display=['target_price','drop_pct'].includes(ruleMode.value)?'':'none';ruleInput.placeholder=ruleMode.value==='drop_pct'?'نسبة %':'السعر بعملة المنتج';ruleInput.max=ruleMode.value==='drop_pct'?'99.999':'1000000';}
+        ruleMode.addEventListener('change',changeRuleVisibility);changeRuleVisibility();
+        const prefill = new URLSearchParams(location.search).get('url');
+        if(prefill && /^https?:\/\//i.test(prefill)) document.getElementById('targetUrlInput').value=prefill;
+        async function editTargetSettings(id){
+            const t=targetItems.find(x=>Number(x.id)===Number(id));if(!t)return;
+            const dlg=document.getElementById('targetSettingsDialog');const f=document.getElementById('targetSettingsForm');
+            f.elements.mode.value=t.notify_on||'any_change';f.elements.value.value=t.target_price??t.target_drop_pct??'';f.elements.active.checked=Number(t.is_active)===1;
+            f.onsubmit=async ev=>{ev.preventDefault();const mode=f.elements.mode.value;const val=f.elements.value.value;try{let r=await fetch('/api/targets/'+id+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({notify_on:mode,target_price:mode==='target_price'?val:null,target_drop_pct:mode==='drop_pct'?val:null,is_active:f.elements.active.checked})});let d=await r.json();if(!d.ok){document.getElementById('targetSettingsError').textContent=d.error;return;}dlg.close();await loadTargets();showToast('تم حفظ الإعدادات');}catch(e){document.getElementById('targetSettingsError').textContent='تعذر الحفظ';}};
+            document.getElementById('targetSettingsError').textContent='';dlg.showModal();
+        }
         async function loadTargets() {
             const res = await fetch('/api/targets');
             if (!res.ok) return;
             const data = await res.json();
+            targetItems=data.items||[];
             const quotaEl = document.getElementById('targetsQuotaPill');
             if (quotaEl) {
                 quotaEl.textContent = `${data.active_count} / ${data.max_allowed} منتجات`;
@@ -3321,12 +3410,12 @@ def page_targets(request: Request):
                         : item.current_price != null
                             ? `<span class="badge-promo" title="${escapeHtml(item.last_error || '')}">آخر سعر محفوظ • إعادة المحاولة</span>`
                             : `<span class="badge-promo" title="${escapeHtml(item.last_error || '')}">🕓 بانتظار أول قراءة</span>`;
-                const modeLabel = item.notify_on === 'drop_only' ? 'نزول السعر فقط' : 'أي تغيير في السعر';
+                const modeLabel = item.notify_on === 'target_price' ? `سعر مستهدف: ${Number(item.target_price).toFixed(3)} ${escapeHtml(item.currency||'')}` : item.notify_on === 'drop_pct' ? `انخفاض ${Number(item.target_drop_pct)}%` : item.notify_on === 'drop_only' ? 'نزول السعر فقط' : 'أي تغيير في السعر';
                 const imgSrc = (item.image_url && /^https?:\/\//i.test(item.image_url)) ? item.image_url : '/favicon.svg';
                 return `
                     <article class="deal-card">
                         <div class="deal-thumb" style="height:175px;">
-                            <div class="badges-top-right">${statusBadge}</div>
+                            <div class="badges-top-right">${Number(item.is_active)===0?'<span class="badge-promo">متوقف مؤقتاً</span>':statusBadge}</div>
                             <span class="badge-store">${escapeHtml(item.store_name || 'متجر')}</span>
                             <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(item.product_title || '')}" loading="lazy" onerror="this.onerror=null; this.src='/favicon.svg';" />
                         </div>
@@ -3343,6 +3432,7 @@ def page_targets(request: Request):
                                 <button type="button" class="btn-hist" onclick="loadTargetHistory(${item.id})">📊 السجل</button>
                                 <button type="button" class="btn-hist btn-save saved" onclick="deleteTarget(${item.id}, this)">حذف</button>
                             </div>
+                            <button class="btn-outline" type="button" onclick="editTargetSettings(${item.id})">⚙ إعدادات التنبيه / إيقاف</button>
                         </div>
                     </article>
                 `;
@@ -3358,7 +3448,9 @@ def page_targets(request: Request):
                 showToast('⚠️ يرجى لصق رابط منتج صحيح أولاً');
                 return;
             }
+            if (['target_price','drop_pct'].includes(modeSel.value) && (!ruleInput.value || Number(ruleInput.value)<=0)) {showToast('حدد السعر أو نسبة الانخفاض');return;}
             this.disabled = true;
+            ruleInput.disabled = true;
             urlInp.disabled = true;
             modeSel.disabled = true;
             this.textContent = 'جاري جلب بيانات المنتج وبدء المراقبة...';
@@ -3366,7 +3458,7 @@ def page_targets(request: Request):
                 const res = await fetch('/api/targets', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ product_url, notify_on: modeSel.value })
+                    body: JSON.stringify({ product_url, notify_on: modeSel.value, target_price:modeSel.value==='target_price'?ruleInput.value:null,target_drop_pct:modeSel.value==='drop_pct'?ruleInput.value:null })
                 });
                 const d = await res.json();
                 if (!res.ok || !d.ok) {
@@ -3381,6 +3473,7 @@ def page_targets(request: Request):
             } finally {
                 this.disabled = false;
                 urlInp.disabled = false;
+                ruleInput.disabled = false;
                 modeSel.disabled = false;
                 this.textContent = '+ ابدأ المراقبة';
             }
@@ -3388,19 +3481,24 @@ def page_targets(request: Request):
 
         async function loadTargetHistory(id) {
             try {
-                const res = await fetch('/api/targets/' + id + '/history');
+                const res = await fetch('/api/targets/' + id + '/insights');
                 const d = await res.json();
                 if (!res.ok || !d.ok) { showToast('⚠️ تعذر جلب السجل'); return; }
                 const panel = document.getElementById('targetHistoryPanel');
                 const rows = document.getElementById('targetHistoryRows');
                 rows.replaceChildren();
-                for (const item of d.items) {
+                const analysis=d.analysis||{};
+                const readings=d.history||[];
+                document.getElementById('targetInsightSummary').textContent=(analysis.score==null?'مؤشر الصيدة: بيانات غير كافية':`مؤشر الصيدة: ${analysis.score}/100 — ${analysis.label}`)+(analysis.low==null?'':` | أقل سعر: ${Number(analysis.low).toFixed(3)} ${d.currency||''} | المتوسط: ${Number(analysis.average).toFixed(3)}`);
+                if(targetTrend)targetTrend.destroy();
+                if(window.Chart && readings.length){targetTrend=new Chart(document.getElementById('targetTrendChart'),{type:'line',data:{labels:readings.map(x=>new Date(Number(x.checked_at)*1000).toLocaleString('ar-BH')),datasets:[{label:'السعر',data:readings.map(x=>Number(x.price)),borderColor:'#FF2A44',tension:.2}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}}}});}
+                for (const item of readings.slice().reverse()) {
                     const line = document.createElement('div');
                     line.style.cssText = 'padding:8px 0;border-bottom:1px solid var(--border-color);';
-                    line.textContent = new Date(Number(item.checked_at) * 1000).toLocaleString('ar-BH') + ' — ' + Number(item.price).toFixed(3) + ' ' + (item.currency || 'BHD');
+                    line.textContent = new Date(Number(item.checked_at) * 1000).toLocaleString('ar-BH') + ' — ' + Number(item.price).toFixed(3) + ' ' + (d.currency || 'BHD');
                     rows.appendChild(line);
                 }
-                if (!d.items.length) rows.textContent = 'لا توجد قراءات بعد';
+                if (!readings.length) rows.textContent = 'لا توجد قراءات بعد';
                 panel.style.display = 'block';
                 panel.scrollIntoView({behavior:'smooth', block:'nearest'});
             } catch (err) { showToast('⚠️ تعذر الاتصال'); }
@@ -3488,6 +3586,8 @@ def build_header_auth_html(user: Optional[dict]) -> str:
         <a href="/used/new" class="btn-primary">+ بيع مستعمل</a>
         <a href="/my-used" class="btn-outline">📦 إعلاناتي</a>
         <a href="/wishlist" class="btn-outline">⭐ المفضلة</a>
+        <a href="/notifications" class="btn-outline">🔔 الإشعارات</a>
+        <a href="/offers" class="btn-outline">عروض المستعمل</a>
         <span style="font-size:0.82rem; font-weight:800; color:var(--text-secondary); white-space:nowrap;">{safe_name}</span>
         <a href="/logout" class="btn-outline">خروج</a>
     """
@@ -4451,12 +4551,14 @@ def render_layout(
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{html.escape(page_title)} | صيدة 🎯</title>
+    {sf.seo_head(active_nav, page_title)}
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
+        #seedaInstall[hidden] {{display:none !important;}}
         :root {{
             --bh-red: #CE1126;
             --bh-red-bright: #FF2A44;
@@ -5909,6 +6011,7 @@ def render_layout(
             <div class="nav-actions">
                 <button type="button" class="theme-btn" id="themeToggleBtn" title="بدّل الوضع الليلي والنهاري">☀️</button>
                 {auth_buttons_html}
+                <button type="button" class="btn-outline" id="seedaInstall" hidden>تثبيت صيدة</button>
             </div>
 
             <form class="nav-search" action="/deals" method="get">
@@ -5924,6 +6027,8 @@ def render_layout(
                 <a href="/categories" class="{nav_cls('categories')}">الأقسام</a>
                 <a href="/coupons" class="{nav_cls('coupons')}">🎟️ كوبونات</a>
                 <a href="/stores" class="{nav_cls('stores')}">المتاجر</a>
+                <a href="/compare" class="{nav_cls('compare')}">مقارنة</a>
+                <a href="/assistant" class="{nav_cls('assistant')}">مساعد صيدة</a>
             </nav>
         </div>
     </header>
@@ -6371,6 +6476,7 @@ def render_layout(
         }}
     </script>
     {extra_script}
+    {sf.PWA_SCRIPT}
 </body>
 </html>"""
 
@@ -7438,6 +7544,7 @@ def page_used_detail(listing_id: int, request: Request):
             </div>
 
             {compare_box_html}
+            {sf.used_controls(listing_id, user, is_owner, row)}
         </div>
     </div>
     """
@@ -7736,6 +7843,9 @@ def page_stores(request: Request):
     </script>
     """
     return render_layout("المتاجر", "stores", body, script, user=user)
+
+
+sf.install(app, sys.modules[__name__])
 
 
 if __name__ == "__main__":
