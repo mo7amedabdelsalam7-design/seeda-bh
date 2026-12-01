@@ -14,6 +14,7 @@ import re
 import struct
 import smtplib
 import threading
+from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import time
@@ -2886,13 +2887,13 @@ def api_targets_list(request: Request):
         return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized", "items": []})
     items = _get_user_targets(int(user["id"]))
     active_count = sum(1 for x in items if int(x.get("is_active") or 0) == 1)
-    return {
+    return JSONResponse({
         "ok": True,
         "count": len(items),
         "active_count": active_count,
         "max_allowed": MAX_TARGET_PRODUCTS_PER_USER,
         "items": items,
-    }
+    }, headers={"Cache-Control":"private, no-store"})
 
 
 @app.post("/api/targets")
@@ -3383,7 +3384,7 @@ def page_targets(request: Request):
             document.getElementById('targetSettingsError').textContent='';dlg.showModal();
         }
         async function loadTargets() {
-            const res = await fetch('/api/targets');
+            const res = await fetch('/api/targets', {cache:'no-store'});
             if (!res.ok) return;
             const data = await res.json();
             targetItems=data.items||[];
@@ -3433,6 +3434,7 @@ def page_targets(request: Request):
                                 <button type="button" class="btn-hist btn-save saved" onclick="deleteTarget(${item.id}, this)">حذف</button>
                             </div>
                             <button class="btn-outline" type="button" onclick="editTargetSettings(${item.id})">⚙ إعدادات التنبيه / إيقاف</button>
+                            <button class="btn-outline" type="button" onclick="testTargetAlert(${item.id}, this)">🔔 إرسال تنبيه تجريبي</button>
                         </div>
                     </article>
                 `;
@@ -3530,9 +3532,17 @@ def page_targets(request: Request):
             }
         });
 
+        async function testTargetAlert(id, btn) {
+            btn.disabled=true;
+            try { const r=await fetch('/api/targets/'+id+'/test-alert',{method:'POST'});const d=await r.json();showToast(d.message||d.error||'تعذر إرسال التنبيه'); }
+            catch(e){showToast('تعذر الاتصال بالخادم');} finally{btn.disabled=false;}
+        }
         loadTelegramStatus(false);
         scheduleTelegramStatus();
         loadTargets();
+        function refreshVisibleTargets(){if(!document.hidden && !document.querySelector('dialog[open]')) loadTargets().catch(()=>{});}
+        window.addEventListener('focus',refreshVisibleTargets);
+        setInterval(refreshVisibleTargets,15000);
     </script>
     """
     return render_layout("استهداف ومراقبة منتج", "targets", body, script, user=user)
@@ -3550,7 +3560,17 @@ def apply_affiliate(raw_url: str) -> str:
 def format_time_ago(ts: Optional[float]) -> str:
     if not ts:
         return "الحين"
-    diff = max(0, int(time.time() - float(ts)))
+    try:
+        if isinstance(ts, datetime):
+            observed = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).timestamp()
+        else:
+            try: observed = float(ts)
+            except (ValueError, TypeError):
+                dt = datetime.fromisoformat(str(ts).replace('Z', '+00:00'))
+                observed = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        diff = max(0, int(time.time() - observed))
+    except (ValueError, TypeError, OverflowError):
+        return "وقت غير متاح"
     if diff < 60:
         return "من شوي"
     if diff < 3600:
@@ -4273,10 +4293,11 @@ def api_wishlist_list(request: Request):
         items = []
         for raw_r in cur.fetchall():
             r = _row_to_dict(raw_r)
-            r["url"] = apply_affiliate(str(r.get("url") or ""))
+            r["url"] = apply_affiliate(sf.safe_url(r.get("url")))
             r["saved_ago"] = format_time_ago(r.get("created_at"))
             items.append(r)
-        return {"ok": True, "count": len(items), "items": items}
+        from fastapi.encoders import jsonable_encoder
+        return JSONResponse(jsonable_encoder({"ok": True, "count": len(items), "items": items}), headers={"Cache-Control":"private, no-store"})
     finally:
         conn.close()
 
@@ -4292,6 +4313,8 @@ async def api_wishlist_toggle(request: Request):
     except Exception:
         payload = {}
 
+    if not isinstance(payload, dict) or not sf.same_origin(request):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_request"})
     deal_key = str(payload.get("deal_key") or "").strip()
     if not deal_key:
         return JSONResponse(status_code=400, content={"ok": False, "error": "missing_deal_key"})
@@ -4312,6 +4335,13 @@ async def api_wishlist_toggle(request: Request):
             )
             saved = False
         else:
+            # Older auth schema uses TIMESTAMP, whereas the later app schema uses epoch seconds.
+            created_at = time.time()
+            if getattr(conn, "kind", "") == "pg" or is_pg():
+                cur.execute("SELECT a.atttypid::regtype::text AS data_type FROM pg_attribute a WHERE a.attrelid = to_regclass('saved_deals') AND a.attname = 'created_at' AND NOT a.attisdropped")
+                col = _row_to_dict(cur.fetchone())
+                if str(col.get('data_type') or '').startswith('timestamp'):
+                    created_at = datetime.now(timezone.utc) if 'with time zone' in col['data_type'] and 'without' not in col['data_type'] else datetime.now(timezone.utc).replace(tzinfo=None)
             cur.execute(
                 _sql(
                     conn,
@@ -4325,15 +4355,16 @@ async def api_wishlist_toggle(request: Request):
                     deal_key,
                     str(payload.get("title") or ""),
                     str(payload.get("price") or ""),
-                    str(payload.get("url") or ""),
-                    time.time(),
+                    sf.safe_url(payload.get("url")),
+                    created_at,
                 ),
             )
             saved = True
         conn.commit()
         return {"ok": True, "saved": saved}
     except Exception as exc:
-        return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
+        logging.exception("Wishlist update failed")
+        return JSONResponse(status_code=500, content={"ok": False, "error": "تعذر حفظ المفضلة. حاول مرة أخرى."})
     finally:
         conn.close()
 
@@ -6300,9 +6331,9 @@ def render_layout(
                     btn.classList.toggle('saved', !!data.saved);
                     btn.textContent = data.saved ? '⭐' : '☆';
                     showToast(data.saved ? '⭐ انحفظت في المفضلة!' : 'تمت الإزالة من المفضلة');
-                }}
+                }} else {{ showToast(data.error || 'تعذر حفظ المفضلة'); }}
             }} catch (e) {{
-                console.error(e);
+                console.error(e); showToast('تعذر الاتصال بالمفضلة');
             }}
         }}
 
@@ -6375,7 +6406,7 @@ def render_layout(
                 title: p.name || '',
                 price: `${{currStr}} BHD`,
                 url: p.affiliate_url || p.product_url || ''
-            }}).replace(/"/g, '&quot;');
+            }});
             const shareArgs = [
                 JSON.stringify(displayName),
                 JSON.stringify(currStr),
@@ -6404,7 +6435,7 @@ def render_layout(
                         </div>
                         <div class="card-actions">
                             <a href="${{escapeHtml(p.affiliate_url)}}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" onclick='toggleSaveDeal(this, ${{savePayload}})' title="احفظه في المفضلة">${{isSaved ? '⭐' : '☆'}}</button>
+                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" data-save="${{escapeHtml(savePayload)}}" onclick="toggleSaveDeal(this, JSON.parse(this.dataset.save))" title="احفظه في المفضلة">${{isSaved ? '⭐' : '☆'}}</button>
                             <button type="button" class="btn-hist" onclick="openHistoryModal('${{escapeHtml(p.sku)}}')" title="تاريخ السعر">📊</button>
                             <button type="button" class="btn-hist" onclick='shareDeal(${{shareArgs}})' title="مشاركة العرض">📤</button>
                         </div>
@@ -7589,8 +7620,8 @@ def page_wishlist(request: Request):
     script = """
     <script>
         async function loadWishlist() {
-            const res = await fetch('/api/wishlist');
-            if (!res.ok) return;
+            const res = await fetch('/api/wishlist', {cache:'no-store'});
+            if (!res.ok) { document.getElementById('wishlistGrid').textContent='تعذر تحميل المفضلة، أعد المحاولة.'; return; }
             const data = await res.json();
             const pill = document.getElementById('wishlistCountPill');
             if (pill) pill.textContent = `${data.count || 0} محفوظ`;
@@ -7621,11 +7652,11 @@ def page_wishlist(request: Request):
                     </div>
                     <div style="display:flex; flex-direction:column; gap:12px;">
                         <div class="price-row" style="background:var(--bg-input); padding:10px 12px; border-radius:12px; border:1px solid var(--border-color);">
-                            <span class="price-now">${escapeHtml(item.price || '')}</span>
+                            <span class="price-now">${escapeHtml(item.live_price != null ? Number(item.live_price).toFixed(3) + ' BHD' : item.price || '')}</span>
                         </div>
                         <div class="card-actions" style="grid-template-columns: 1fr auto;">
                             <a href="${escapeHtml(item.url || '#')}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist btn-save saved" onclick="removeFromWishlist('${escapeHtml(String(item.deal_key))}', this)">إزالة</button>
+                            <button type="button" class="btn-hist btn-save saved" data-key="${escapeHtml(String(item.deal_key))}" onclick="removeFromWishlist(this.dataset.key, this)">إزالة</button>
                         </div>
                     </div>
                 </article>

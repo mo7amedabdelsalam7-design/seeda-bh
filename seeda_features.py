@@ -266,17 +266,65 @@ def search_catalog(query, budget=None, limit=30):
     return rows
 
 
+# Arabic intent parser and grouped synonyms: all meaningful concepts must match,
+# but alternative terms within a concept can match English or Arabic catalog names.
+ASSISTANT_ALIASES = {
+    'phone': ('phone','smartphone','mobile','galaxy','iphone','موبايل','هاتف','جوال'),
+    'laptop': ('laptop','notebook','macbook','لابتوب','لاب توب','حاسوب محمول'),
+    'samsung': ('samsung','سامسونج','سامسونغ'), 'iphone': ('iphone','ايفون','آيفون'),
+    'galaxy': ('galaxy','جالكسي','جالاكسي','جالكسي'), 'lenovo': ('lenovo','لينوفو'),
+    'apple': ('apple','ابل','أبل'), 'airpods': ('airpods','ايربودز','إيربودز'),
+    'watch': ('watch','smartwatch','ساعة','ساعه'), 'perfume': ('perfume','fragrance','عطر','عطور'),
+    'headphones': ('headphone','earbuds','headset','سماعة','سماعات'),
+    'tv': ('tv','television','تلفزيون','شاشة'), 'pro': ('pro','برو'), 'max': ('max','ماكس'),
+    'ultra': ('ultra','الترا','ألترا'), 'gb': ('gb','جيجا'), 'tb': ('tb','تيرا'),
+}
+
+
+def assistant_normalize(value):
+    value = str(value).lower().translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫أإآىة','01234567890123456789.ااايه'))
+    return re.sub(r'[\u064b-\u065f\u0670ـ]','',value)
+
+
 def assistant_search(question):
-    q = str(question or '')[:300].translate(str.maketrans('٠١٢٣٤٥٦٧٨٩٫','0123456789.'))
-    m = re.search(r'(?:ميزانية|حدود|أقل من|اقل من|تحت|حتى|budget|under)\s*(\d+(?:\.\d+)?)',q,re.I)
-    if not m:
-        m = re.search(r'(\d+(?:\.\d+)?)\s*(?:دينار|BHD|BD)',q,re.I)
-    budget = number(m.group(1)) if m else None
-    if m: q = q[:m.start()]+' '+q[m.end():]
-    q = re.sub(r'\b(?:عايز|عاوز|أريد|اريد|ابغى|ابي|أبي|أفضل|افضل|ارخص|أرخص|منتج|مناسب|في|بحدود|دينار|بحريني|البحرين|بميزانية|ميزانية|سعر|بكم|ابحث|عن|لي|ممكن|ايه|شراء|اشتري|أشتري|best|find|cheap|for|a|the|BHD|BD)\b',' ',q,flags=re.I)
-    for ar,en in [('آيفون','iphone'),('ايفون','iphone'),('ايفونات','iphone'),('لابتوب','laptop'),('سامسونج','samsung'),('ايربودز','airpods')]:
-        q = re.sub(r'\b'+ar+r'\b',en,q)
-    return ' '.join(q.split()), budget
+    q=assistant_normalize(str(question or '')[:300])
+    m=re.search(r'(?:في حدود|بحدود|حدود|بميزانيه|ميزانيه|اقل من|بحد اقصي|حد اقصي|تحت|حتي|معايا|معي|budget|under|up to)\s*(\d+(?:\.\d+)?)',q,re.I)
+    if not m: m=re.search(r'(\d+(?:\.\d+)?)\s*(?:دينار|bhd|bd)\b',q,re.I)
+    budget=number(m.group(1)) if m else None
+    if m: q=q[:m.start()]+' '+q[m.end():]
+    q=q.replace('لاب توب','لابتوب')
+    stop=set('عايز عاوز عايزه عاوزه اريد ابغي ابي افضل ارخص احسن عروض عرض خصومات خصم صيدات صيده منتج منتجات مناسب مناسبه في من بحدود حدود دينار بحريني البحرين بميزانيه ميزانيه سعر اسعار بكم ابحث عن لي ممكن ايه شراء اشتري ابي عندكم موجود متوفر هل ما هو هي جديد جديده best find cheap cheapest for a the bhd bd deals offers'.split())
+    reverse={assistant_normalize(alias):key for key,aliases in ASSISTANT_ALIASES.items() for alias in aliases if ' ' not in alias}
+    words=[]
+    for word in re.findall(r'[\w]+',q):
+        if word in stop: continue
+        word=reverse.get(word,word)
+        if word not in words: words.append(word)
+    return ' '.join(words[:8]),budget
+
+
+def assistant_catalog(question, limit=12):
+    words,budget=assistant_search(question)
+    if not words and budget is None: return words,budget,[]
+    groups=[]
+    for word in words.split():
+        groups.append(tuple(dict.fromkeys((word,*ASSISTANT_ALIASES.get(word,())))))
+    with database() as (conn,cur):
+        params=[]; conditions=['COALESCE(in_stock,1)=1','current_price>0']
+        for group in groups:
+            conditions.append('('+' OR '.join("LOWER(name) LIKE ? ESCAPE '!'" for _ in group)+')')
+            params.extend('%'+v.replace('!','!!').replace('%','!%').replace('_','!_')+'%' for v in group)
+        if budget is not None: conditions.append('current_price<=?');params.append(budget)
+        if 'phone' in words.split() or 'laptop' in words.split() or 'iphone' in words.split():
+            # Exclude common accessory-only titles for explicit device queries.
+            for accessory in ('case for','phone case','screen protector','laptop sleeve','كفر','جراب','حماية شاشة'):
+                conditions.append('LOWER(name) NOT LIKE ?');params.append('%'+accessory+'%')
+        sql(conn,cur,'SELECT sku,store,name,current_price,image_url,product_url,updated_at FROM products WHERE '+' AND '.join(conditions)+' ORDER BY current_price ASC LIMIT ?',(*params, min(60,max(1,int(limit)))))
+        rows=cur.fetchall()
+    for row in rows:
+        row['store_label']=A.STORE_META.get(row.get('store'),{}).get('label',row.get('store'))
+        row['age_hours']=round(max(0,time.time()-float(row.get('updated_at') or 0))/3600,1)
+    return words,budget,rows
 
 
 def ai_enabled():
@@ -344,7 +392,7 @@ def bot_command(chat, text):
         sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
         exists = cur.fetchone()
         if exists:
-            A.send_target_telegram_alert(chat,'المنتج موجود بالفعل في قائمة الاستهداف.'); return True
+            A.send_target_telegram_alert(chat,'المنتج موجود بالفعل في حسابك (#'+str(exists['id'])+'). '+e(PUBLIC_BASE+'/targets')); return True
         sql(conn,cur,'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND COALESCE(is_active,1)=1',(uid,))
         if int(cur.fetchone()['n'])>=A.MAX_TARGET_PRODUCTS_PER_USER:
             A.send_target_telegram_alert(chat,'وصلت للحد الأقصى من المنتجات المستهدفة.'); return True
@@ -353,8 +401,12 @@ def bot_command(chat, text):
         currency = A._infer_currency_from_url(url,urlsplit(url).hostname or '')
         sql(conn,cur,'''INSERT INTO watched_targets(user_id,user_email,telegram_chat_id,product_url,store_name,product_title,currency,notify_on,is_active,last_status,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,'any_change',1,'pending',?,?) ON CONFLICT(user_id,product_url) DO NOTHING''',(uid,rows[0]['email'],chat,url,store,title,currency,now,now))
+        sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
+        saved=cur.fetchone()
+        if not saved: raise RuntimeError('Target insertion was not verified')
+        tid=int(saved['id'])
         conn.commit()
-    A.send_target_telegram_alert(chat,'🎯 تم حفظ الرابط. سيحاول محرك المراقبة قراءة اسم المنتج وصورته وسعره في دورة الفحص التالية. يمكنك متابعته من '+e(PUBLIC_BASE+'/targets'))
+    A.send_target_telegram_alert(chat,'🎯 تم حفظ المنتج في حسابك برقم #'+str(tid)+'. سيتم جلب السعر في دورة الفحص التالية. افتح صفحة الاستهداف بنفس الحساب: '+e(PUBLIC_BASE+'/targets'))
     return True
 
 
@@ -457,6 +509,39 @@ def install(app, module):
         except ValueError as exc: return error(str(exc))
         return {'ok':True}
 
+    @app.post('/api/targets/{target_id}/test-alert')
+    def test_alert(target_id:int,request:Request):
+        uid=user_id(request)
+        if not uid:return error('سجّل دخولك',401)
+        if not same_origin(request):return error('طلب غير مسموح',403)
+        with database() as (conn,cur):
+            sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
+            sql(conn,cur,'SELECT * FROM watched_targets WHERE id=? AND user_id=?',(target_id,uid))
+            t=cur.fetchone()
+            if not t:return error('المنتج غير موجود في حسابك',404)
+            linked=A._get_linked_telegram_for_user(conn,uid);chat=str(linked.get('telegram_chat_id') or '')
+            if not chat or not A.TARGET_BOT_TOKEN:return error('اربط تيليجرام أولاً وتأكد من إعدادات البوت',400)
+            sql(conn,cur,"SELECT MAX(created_at) AS last_test FROM seeda_notifications WHERE user_id=? AND kind='test'",(uid,))
+            if time.time()-float(cur.fetchone()['last_test'] or 0)<60:return error('انتظر دقيقة قبل إرسال اختبار آخر',429)
+            image=safe_url(t.get('image_url')); title='اختبار تنبيه صيدة — ليس تغيراً فعلياً للسعر'
+            price=(f"{float(t['current_price']):.3f} {t.get('currency') or 'BHD'}" if t.get('current_price') is not None else 'غير متاح بعد')
+            body=f"{t.get('product_title') or 'منتج'}\nآخر سعر محفوظ: {price}"
+            nid=notice(conn,cur,uid,'test',title,body,t['product_url'],image,target_id)
+            sql(conn,cur,"UPDATE seeda_notifications SET delivery_state='testing' WHERE id=?",(nid,));conn.commit()
+        text='<b>'+e(title)+'</b>\n'+e(body[:650])
+        photo=False;sent=False;ambiguous=False
+        if image:
+            try:
+                r=A.requests.post(f'https://api.telegram.org/bot{A.TARGET_BOT_TOKEN}/sendPhoto',json={'chat_id':chat,'photo':image,'caption':text,'parse_mode':'HTML'},timeout=12)
+                photo=bool(r.ok and r.json().get('ok'));sent=photo
+                ambiguous=not photo and r.status_code not in (400,403)
+            except Exception: ambiguous=True
+        if not sent and not ambiguous: sent=A.send_target_telegram_alert(chat,text)
+        with database() as (conn,cur):
+            sql(conn,cur,'UPDATE seeda_notifications SET delivery_state=?,attempts=1 WHERE id=?',('sent' if sent else 'unconfirmed' if ambiguous else 'failed',nid));conn.commit()
+        message='تم إرسال الاختبار بالصورة' if photo else 'تم إرسال اختبار نصي فقط؛ الصورة غير متاحة أو رفضها تيليجرام' if sent else 'لم يتم تأكيد الإرسال من تيليجرام' if ambiguous else 'تعذر إرسال الاختبار'
+        return JSONResponse({'ok':sent,'photo_sent':photo,'message':message},status_code=200 if sent else 502)
+
     @app.get('/api/notifications')
     def notifications_api(request:Request):
         uid=user_id(request)
@@ -513,10 +598,12 @@ def install(app, module):
         q=q[:300]; results=[]; summary=''
         if q:
             try:
-                words,budget=assistant_search(q)
-                results=search_catalog(words,budget,12)
+                words,budget,results=assistant_catalog(q,12)
                 summary='بحث عن: '+(words or 'لم يتم تحديد منتج')+ (f' • الميزانية: {budget:g} BHD' if budget else '')
             except ValueError as exc: summary=str(exc)
+            except Exception:
+                LOG.exception('Assistant catalog search failed')
+                summary='تعذر البحث مؤقتاً. حاول مرة أخرى.'
         body=f'''<section class="hero-showcase" style="margin-bottom:20px"><h1>Saida AI — مساعد التسوق</h1><p>مساعد بحث ذكي قائم على كتالوج صيدة وقواعد الميزانية، وليس نموذج ذكاء اصطناعي توليدي. جرّب: آيفون في حدود 300 دينار.</p><form method="get"><input name="q" required maxlength="300" style="width:min(100%,550px)" value="{e(q)}" placeholder="اسأل عن منتج وميزانية"><button class="btn-primary">ابحث لي</button></form><p>{e(summary)}</p></section>'''
         if ai_enabled():
             body += '<section class="hero-showcase" style="margin-bottom:20px"><h2>بحث بمساعدة الذكاء الاصطناعي</h2><p>اختياري للمستخدم المسجل. يُرسل نص البحث فقط إلى مزود الذكاء الاصطناعي لتحسين الكلمات؛ لا ترسل بيانات شخصية. الأسعار من كتالوج صيدة.</p><form method="post" action="/assistant/ai"><input name="question" maxlength="300" required placeholder="ماذا تريد شراءه؟"><button class="btn-primary">بحث بالذكاء الاصطناعي</button></form></section>'
@@ -601,8 +688,12 @@ def install(app, module):
 
     @app.get('/sitemap.xml',include_in_schema=False)
     def sitemap():
-        with database() as (conn,cur):
-            cur.execute('SELECT COUNT(*) AS n FROM products WHERE COALESCE(in_stock,1)=1'); n=cur.fetchone()['n']
+        try:
+            with database() as (conn,cur):
+                cur.execute('SELECT COUNT(*) AS n FROM products WHERE COALESCE(in_stock,1)=1'); n=int(cur.fetchone()['n'])
+        except Exception:
+            LOG.exception('Sitemap catalog count failed; serving public index only')
+            n=0
         urls=[PUBLIC_BASE+'/sitemap-public.xml']+[PUBLIC_BASE+f'/sitemap-products/{i}.xml' for i in range(1,(n+4999)//5000+1)]
         return Response('<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+''.join('<sitemap><loc>'+xml_escape(u)+'</loc></sitemap>' for u in urls)+'</sitemapindex>',media_type='application/xml')
 
@@ -611,8 +702,12 @@ def install(app, module):
 
     @app.get('/sitemap-public.xml',include_in_schema=False)
     def sitemap_public():
-        with database() as (conn,cur):
-            cur.execute("SELECT id FROM used_listings WHERE status='approved' AND COALESCE(is_sold,0)=0 ORDER BY id DESC LIMIT 49000"); ids=cur.fetchall()
+        try:
+            with database() as (conn,cur):
+                cur.execute("SELECT id FROM used_listings WHERE status='approved' AND COALESCE(is_sold,0)=0 ORDER BY id DESC LIMIT 49000"); ids=cur.fetchall()
+        except Exception:
+            LOG.exception('Sitemap used listings unavailable; serving public pages only')
+            ids=[]
         return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/compare','/assistant']+['/used/'+str(x['id']) for x in ids])
 
     @app.get('/sitemap-products/{n}.xml',include_in_schema=False)
