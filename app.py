@@ -2,6 +2,7 @@ import html
 import sys
 import seeda_features as sf
 import seeda_ui
+import seeda_v5
 import hashlib
 import hmac
 import ipaddress
@@ -1193,20 +1194,27 @@ def _namshi_locale_alternate_url(target: str) -> Optional[str]:
     return urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
 
 
+_PLAYWRIGHT_UNAVAILABLE_UNTIL = 0.0
+
 def _fetch_rendered_product_data(target: str, headers: dict[str, str]) -> dict[str, Any]:
     """
     Render a JavaScript storefront as a fallback.
     Every HTTP(S) browser request is checked against public DNS addresses to avoid SSRF.
     """
+    global _PLAYWRIGHT_UNAVAILABLE_UNTIL
+    if time.monotonic() < _PLAYWRIGHT_UNAVAILABLE_UNTIL:
+        return {"render_error": "Chromium temporarily unavailable; check Render build logs"}
     try:
         from playwright.sync_api import sync_playwright
     except Exception as exc:
         detail = f"{type(exc).__name__}: {str(exc)[:180]}"
+        _PLAYWRIGHT_UNAVAILABLE_UNTIL = time.monotonic() + 300
         logging.warning("Playwright is unavailable for product rendering: %s", detail)
         return {"render_error": detail}
 
     browser = None
     try:
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 headless=True,
@@ -1474,6 +1482,8 @@ def _fetch_rendered_product_data(target: str, headers: dict[str, str]) -> dict[s
             }
     except Exception as exc:
         detail = f"{type(exc).__name__}: {str(exc)[:220]}"
+        if browser is None and ("Executable doesn't exist" in detail or "missing dependencies" in detail.lower() or "shared libraries" in detail.lower()):
+            _PLAYWRIGHT_UNAVAILABLE_UNTIL = time.monotonic() + 300
         logging.warning("Rendered product fetch failed for %s: %s", urlparse(target).hostname or "", detail)
         return {"render_error": detail}
     finally:
@@ -2089,6 +2099,10 @@ def run_price_monitoring_cycle(user_id: Optional[int] = None) -> dict[str, int]:
                 return {"targets_checked": 0, "target_alerts": 0, "favorites_checked": 0, "favorite_alerts": 0, "busy": 1}
             stats = _run_price_monitoring_cycle(user_id)
             stats["target_alerts"] += sf.deliver_pending(user_id)
+            try:
+                stats["web_push_sent"] = seeda_v5.deliver_push()
+            except Exception:
+                logging.warning("Web Push cycle failed")
             if user_id is None:
                 sf.monitor_health(stats)
             return stats
@@ -2340,9 +2354,23 @@ def _telegram_poll_loop() -> None:
         _MONITOR_STOP_EVENT.wait(5)
 
 
+def _web_push_loop() -> None:
+    while not _MONITOR_STOP_EVENT.is_set():
+        try:
+            seeda_v5.deliver_push(limit=5)
+        except Exception:
+            logging.warning("Web Push delivery loop failed")
+        _MONITOR_STOP_EVENT.wait(30)
+
+
+_PUSH_THREAD = None
+
 def start_background_monitor() -> None:
-    global _MONITOR_THREAD, _TG_POLL_THREAD
+    global _MONITOR_THREAD, _TG_POLL_THREAD, _PUSH_THREAD
     _MONITOR_STOP_EVENT.clear()
+    if seeda_v5.push_ready() and not (_PUSH_THREAD and _PUSH_THREAD.is_alive()):
+        _PUSH_THREAD = threading.Thread(target=_web_push_loop,name="seeda-web-push",daemon=True)
+        _PUSH_THREAD.start()
     if os.getenv("SEEDA_MONITOR_MODE", "embedded") != "external" and not (_MONITOR_THREAD and _MONITOR_THREAD.is_alive()):
         _MONITOR_THREAD = threading.Thread(target=_background_monitor_loop, name="seeda-price-monitor", daemon=True)
         _MONITOR_THREAD.start()
@@ -3616,7 +3644,7 @@ def build_header_auth_html(user: Optional[dict]) -> str:
         <a href="/wishlist" class="btn-outline">⭐ المفضلة</a>
         <a href="/notifications" class="btn-outline">🔔 الإشعارات</a>
         <a href="/offers" class="btn-outline">عروض المستعمل</a>
-        <span style="font-size:0.82rem; font-weight:800; color:var(--text-secondary); white-space:nowrap;">{safe_name}</span>
+        <a class="btn-outline" href="/me" title="حسابي">👤 صيدي · {safe_name}</a>
         <a href="/logout" class="btn-outline">خروج</a>
     """
 
@@ -6255,6 +6283,7 @@ def render_layout(
         }}
 
         async function shareDeal(title, priceStr, storeLabel, url) {{
+            try {{ if(window.seedaShareCard && await window.seedaShareCard(title,priceStr,storeLabel,url)) return; }} catch(e) {{}}
             const shareText = `🎯 صيدة في البحرين (${{storeLabel}}):\\n${{title}}\\n💰 السعر: ${{priceStr}} BHD\\n🔗 ${{url}}`;
             if (navigator.share) {{
                 try {{
@@ -6465,6 +6494,7 @@ def render_layout(
     {extra_script}
     {sf.PWA_SCRIPT}
     {sf.seeda_chat.widget(user)}
+    {seeda_v5.SHARE_JS}
 </body>
 </html>"""
 
@@ -7533,6 +7563,7 @@ def page_used_detail(listing_id: int, request: Request):
 
             {compare_box_html}
             {sf.used_controls(listing_id, user, is_owner, row)}
+            {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
         </div>
     </div>
     """

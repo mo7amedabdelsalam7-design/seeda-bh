@@ -3,6 +3,7 @@ import html
 import sys
 import seeda_chat
 import seeda_ui
+import seeda_v5
 import hmac
 import json
 import logging
@@ -24,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '4.6'
+RELEASE = '5.0'
 
 
 def e(value):
@@ -63,6 +64,7 @@ def sql(conn, cur, statement, params=()):
 def ensure_schema(conn):
     seeda_chat.schema(conn)
     seeda_ui.ensure_schema(conn)
+    seeda_v5.schema(conn)
     cur = conn.cursor()
     pg = getattr(conn, 'kind', '') == 'pg'
     real = 'DOUBLE PRECISION' if pg else 'REAL'
@@ -571,6 +573,8 @@ def install(app, module):
     A=module
     seeda_chat.install(app, sys.modules[__name__])
     seeda_ui.install(app, sys.modules[__name__])
+    seeda_v5.install(app, sys.modules[__name__])
+    seeda_v5.install_actions(app, sys.modules[__name__])
 
     @app.post('/api/targets/{target_id}/settings')
     async def settings_route(target_id:int, request:Request):
@@ -744,8 +748,8 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js=r"""const CACHE='seeda-v46-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
-        return Response(js,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
+        js=r"""const CACHE='seeda-v50-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        return Response(js+seeda_v5.PUSH_SW,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
     def offline():
@@ -753,7 +757,7 @@ def install(app, module):
 
     @app.get('/seo-check',response_class=HTMLResponse,include_in_schema=False)
     def seo_check(request:Request):
-        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.6</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
+        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V5.0</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
 
     @app.api_route('/robots.txt',methods=['GET','HEAD'],include_in_schema=False)
     def robots():
@@ -862,6 +866,7 @@ def install(app, module):
         proof=request.session.get('seeda_admin_proof','')
         return bool(key and stamp and time.time()-float(stamp)<3600 and hmac.compare_digest(str(proof),hmac.new(key.encode(),str(stamp).encode(),'sha256').hexdigest()))
 
+    seeda_v5.install_admin(app,admin_ok)
     admin_attempts=deque()
     admin_attempt_lock=threading.Lock()
 
@@ -901,6 +906,7 @@ def install(app, module):
         body=f'''<section class="hero-showcase"><h1>إدارة صيدة</h1><form method="post" action="/admin/logout"><button class="btn-outline">خروج الإدارة</button></form><div class="products-grid">{stat_html}</div><p>تيليجرام (عملية الويب): {e(A._TG_CONNECTION_STATE)}</p><h2>صحة المراقبة</h2>{table(['المهمة','آخر تشغيل','النتيجة'],[[e(r['name']),e(A.format_time_ago(r['checked_at'])),e(r['detail'])] for r in health])}<h2>نتائج آخر فحص لكل متجر</h2>{table(['المتجر','العدد','نجاح آخر فحص','آخر محاولة'],[[e(r['store']),e(r['n']),e(r['good']),e(A.format_time_ago(r['latest']))] for r in stores])}<h2>محاولات غير ناجحة حديثة</h2>{table(['المتجر','الحالة','آخر محاولة'],[[e(r['store_name']),e(r['last_status']),e(A.format_time_ago(r['last_checked_at']))] for r in failures])}<h2>بلاغات المستعمل</h2>{table(['الإعلان','السبب','الإجراء'],report_rows)}</section>'''
         script='''<script>document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST'});if(r.ok)location.reload();});</script>'''
         body+= '<section class="hero-showcase">'+seeda_ui.admin_feedback(sys.modules[__name__])+'</section>'
+        body+=seeda_v5.admin_panel()
         result=page(request,'لوحة الإدارة',body,'admin',script);result.headers['Cache-Control']='no-store';return result
 
     @app.post('/admin/reports/{rid}/close')
