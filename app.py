@@ -1938,7 +1938,7 @@ def _process_telegram_update(upd: dict[str, Any]) -> Optional[int]:
     chat_id = str(chat.get("id") or "").strip()
     if chat.get("type") != "private" or not chat_id:
         return 0
-    text = str(msg.get("text") or "").strip()
+    text = sf.telegram_message_text(msg)
     m = re.fullmatch(r"/(?:start|link)(?:@\w+)?\s+link_([A-Za-z0-9_-]{20,64})", text, re.I)
     if m:
         link_data, reason = _verify_telegram_link_payload(m.group(1))
@@ -1994,6 +1994,9 @@ def _process_telegram_update(upd: dict[str, Any]) -> Optional[int]:
         return 1
     try:
         if sf.bot_command(chat_id, text):
+            return 0
+        if text or msg.get("caption"):
+            send_target_telegram_alert(chat_id, "أرسل رابط المنتج الكامل أو /help. لإضافة رابط استخدم /add ثم الرابط.")
             return 0
     except Exception:
         logging.exception("Telegram command handling failed")
@@ -6063,7 +6066,6 @@ def render_layout(
                 <a href="/coupons" class="{nav_cls('coupons')}">🎟️ كوبونات</a>
                 <a href="/stores" class="{nav_cls('stores')}">المتاجر</a>
                 <a href="/compare" class="{nav_cls('compare')}">مقارنة</a>
-                <a href="/assistant" class="{nav_cls('assistant')}">مساعد صيدة</a>
             </nav>
         </div>
     </header>
@@ -6512,6 +6514,7 @@ def render_layout(
     </script>
     {extra_script}
     {sf.PWA_SCRIPT}
+    {sf.seeda_chat.widget(user)}
 </body>
 </html>"""
 

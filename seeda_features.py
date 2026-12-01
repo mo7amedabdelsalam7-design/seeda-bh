@@ -1,5 +1,7 @@
 """Seeda v4 additive services. No secrets or new Python dependencies."""
 import html
+import sys
+import seeda_chat
 import hmac
 import json
 import logging
@@ -21,7 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '4.2'
+RELEASE = '4.3'
 
 
 def e(value):
@@ -58,6 +60,7 @@ def sql(conn, cur, statement, params=()):
 
 
 def ensure_schema(conn):
+    seeda_chat.schema(conn)
     cur = conn.cursor()
     pg = getattr(conn, 'kind', '') == 'pg'
     real = 'DOUBLE PRECISION' if pg else 'REAL'
@@ -363,17 +366,52 @@ def ai_query(question):
         return fallback,budget,False
 
 
+def telegram_message_text(msg):
+    """Telegram URL and text_link entities use UTF-16 offsets. Captions can contain links too."""
+    text=str(msg.get('text') or msg.get('caption') or '').strip()
+    if text.startswith('/') and not text.lower().startswith('/add'):
+        return text
+    raw=str(msg.get('text') or msg.get('caption') or '')
+    entities=msg.get('entities') or msg.get('caption_entities') or []
+    for ent in entities:
+        try:
+            if ent.get('type')=='text_link': url=str(ent.get('url') or '')
+            elif ent.get('type')=='url':
+                offset=int(ent['offset']); length=int(ent['length'])
+                url=raw.encode('utf-16-le')[offset*2:(offset+length)*2].decode('utf-16-le')
+            else: continue
+            if url.lower().startswith('www.'): url='https://'+url
+            if re.match(r'https?://',url,re.I): return url
+        except (ValueError,TypeError,KeyError,UnicodeError): continue
+    return text
+
+
+def telegram_product_url(text):
+    m=re.search(r'(?:https?://|www\.)[^\s<>\u200b\u200c\u200d\u200e\u200f]+',str(text or ''),re.I)
+    if not m: return ''
+    url=m.group(0).rstrip('.,،؛!\"\'')
+    # Only remove unmatched closing punctuation, not valid balanced URL characters.
+    for a,b in [('(',')'),('[',']'),('{','}')]:
+        while url.endswith(b) and url.count(b)>url.count(a): url=url[:-1]
+    if url.lower().startswith('www.'): url='https://'+url
+    if url.lower().startswith('https://') or url.lower().startswith('http://'):
+        url=url.split(':',1)[0].lower()+':'+url.split(':',1)[1]
+    return url
+
+
 def bot_command(chat, text):
     text=str(text or '').strip()
-    link_match=re.search(r'https?://[^\s<>]+',text,re.I)
-    if not (text.startswith('/') or link_match):
+    # Normalize commands addressed to the bot, e.g. /list@seeda_bot_bot.
+    text=re.sub(r'^(/\w+)@\w+',r'\1',text)
+    link=telegram_product_url(text)
+    if not (text.startswith('/') or link):
         return False
-    if link_match and not text.startswith(('/start','/link','/compare','/price','/drop','/list','/help','/account')):
-        text=link_match.group(0).rstrip('.,،؛')
+    if link and (not text.startswith('/') or text.lower().startswith('/add')):
+        return bot_save_product(chat,link)
     if text.startswith('/start') and 'link_' in text:
         return False
     if text.startswith('/start') or text.startswith('/help'):
-        A.send_target_telegram_alert(chat, 'أهلاً بك في صيدة 🎯\nاربط حسابك من صفحة الاستهداف، ثم أرسل رابط منتج مباشرة.\n/list منتجاتك\n/account تحقق من الحساب المرتبط\n/price رقم_المنتج السعر المطلوب\n/drop رقم_المنتج النسبة\n/compare اسم المنتج\n'+e(PUBLIC_BASE+'/targets'))
+        A.send_target_telegram_alert(chat, 'أهلاً بك في صيدة 🎯\nاربط حسابك من صفحة الاستهداف، ثم أرسل رابط منتج مباشرة.\n/add رابط_المنتج\n/list منتجاتك\n/account تحقق من الحساب المرتبط\n/price رقم_المنتج السعر المطلوب\n/drop رقم_المنتج النسبة\n/compare اسم المنتج\n'+e(PUBLIC_BASE+'/targets'))
         return True
     with database() as (conn, cur):
         sql(conn,cur,'SELECT l.user_id,u.email FROM user_telegram_links l JOIN users u ON u.id=l.user_id WHERE l.telegram_chat_id=? LIMIT 2',(chat,))
@@ -408,36 +446,54 @@ def bot_command(chat, text):
             msg = '\n'.join(f'{e(x["name"][:80])} — {float(x["current_price"]):.3f} BHD ({e(x["store_label"])})' for x in matches)
             A.send_target_telegram_alert(chat,(msg or 'لا توجد نتائج مطابقة')+'\nقارن المواصفات وتاريخ القراءة قبل الشراء. '+e(PUBLIC_BASE+'/compare'))
             return True
-        if not re.match(r'https?://',text,re.I):
-            A.send_target_telegram_alert(chat,'أرسل رابط منتج أو /help لعرض الأوامر.'); return True
-        url = text.strip()
-        if not A._validate_public_product_url(url):
-            A.send_target_telegram_alert(chat,'رابط غير صالح أو غير مسموح.'); return True
-        # Lock user row in PG so simultaneous bot additions respect quota.
-        sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
-        sql(conn,cur,'SELECT user_id FROM user_telegram_links WHERE telegram_chat_id=? LIMIT 2',(chat,))
-        verified=cur.fetchall()
-        if len(verified)!=1 or int(verified[0]['user_id'])!=uid:
-            A.send_target_telegram_alert(chat,'تغير ربط الحساب. أعد ربط تيليجرام من الموقع ثم حاول مرة أخرى.'); return True
-        sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
-        exists = cur.fetchone()
-        if exists:
-            A.send_target_telegram_alert(chat,'المنتج موجود بالفعل في حسابك (#'+str(exists['id'])+'). '+e(PUBLIC_BASE+'/targets')); return True
-        sql(conn,cur,'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND COALESCE(is_active,1)=1',(uid,))
-        if int(cur.fetchone()['n'])>=A.MAX_TARGET_PRODUCTS_PER_USER:
-            A.send_target_telegram_alert(chat,'وصلت للحد الأقصى من المنتجات المستهدفة.'); return True
-        now = time.time(); store = A._detect_store_name_from_url(url)
-        title = A._fallback_product_title_from_url(url,store)
-        currency = A._infer_currency_from_url(url,urlsplit(url).hostname or '')
-        sql(conn,cur,'''INSERT INTO watched_targets(user_id,user_email,telegram_chat_id,product_url,store_name,product_title,currency,notify_on,is_active,last_status,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,'any_change',1,'pending',?,?) ON CONFLICT(user_id,product_url) DO NOTHING''',(uid,rows[0]['email'],chat,url,store,title,currency,now,now))
-        sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
-        saved=cur.fetchone()
-        if not saved: raise RuntimeError('Target insertion was not verified')
-        tid=int(saved['id'])
-        conn.commit()
-    A.send_target_telegram_alert(chat,'🎯 تم حفظ المنتج في حسابك برقم #'+str(tid)+' (الحساب #'+str(uid)+'). سيتم جلب السعر في دورة الفحص التالية. افتح صفحة الاستهداف بنفس الحساب: '+e(PUBLIC_BASE+'/targets'))
-    return True
+        A.send_target_telegram_alert(chat,'أرسل رابط منتج أو /add متبوعاً بالرابط أو /help لعرض الأوامر.')
+        return True
+
+
+def bot_save_product(chat,url):
+    """Commit before acknowledging Telegram. Use same insert columns as the web route.
+    No dependency on ON CONFLICT(user_id,product_url) in legacy databases.
+    """
+    def reply(msg):
+        if not A.send_target_telegram_alert(chat,msg):
+            LOG.warning('TG_ADD_REPLY_FAILED')
+        return True
+    LOG.info('TG_ADD_RECEIVED')
+    if not A._validate_public_product_url(url):
+        LOG.warning('TG_ADD_INVALID_URL')
+        return reply('الرابط غير صالح أو لا يمكن الوصول إلى نطاقه. جرّب نسخ الرابط الكامل من المتجر.')
+    try:
+        with database() as (conn,cur):
+            sql(conn,cur,'SELECT l.user_id,u.email FROM user_telegram_links l JOIN users u ON u.id=l.user_id WHERE l.telegram_chat_id=? LIMIT 2',(chat,))
+            rows=cur.fetchall()
+            if len(rows)!=1: return reply('اربط حساباً واحداً من صفحة الاستهداف: '+e(PUBLIC_BASE+'/targets'))
+            uid=int(rows[0]['user_id'])
+            sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
+            sql(conn,cur,'SELECT user_id FROM user_telegram_links WHERE telegram_chat_id=? LIMIT 2',(chat,))
+            verified=cur.fetchall()
+            if len(verified)!=1 or int(verified[0]['user_id'])!=uid: return reply('تغيّر ربط الحساب. أعد الربط ثم حاول مرة أخرى.')
+            sql(conn,cur,'SELECT id,is_active FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
+            exists=cur.fetchone()
+            if exists:
+                conn.commit()
+                return reply('المنتج موجود بالفعل (#'+str(exists['id'])+'). '+e(PUBLIC_BASE+'/targets'))
+            sql(conn,cur,'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND COALESCE(is_active,1)=1',(uid,))
+            if int(cur.fetchone()['n'])>=A.MAX_TARGET_PRODUCTS_PER_USER: return reply('وصلت للحد الأقصى للمنتجات المستهدفة.')
+            now=time.time(); store=A._detect_store_name_from_url(url)
+            title=A._fallback_product_title_from_url(url,store)
+            currency=A._infer_currency_from_url(url,urlsplit(url).hostname or '')
+            sql(conn,cur,'''INSERT INTO watched_targets(user_id,user_email,telegram_chat_id,product_url,store_name,product_title,image_url,currency,current_price,last_notified_price,notify_on,is_active,last_status,last_error,last_checked_at,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?, ?,NULL,NULL,'any_change',1,'pending',?, ?,?,?)''',(uid,str(rows[0].get('email') or ''),chat,url,store,title,'',currency,'بانتظار أول قراءة',now,now,now))
+            sql(conn,cur,'SELECT id FROM watched_targets WHERE user_id=? AND product_url=?',(uid,url))
+            saved=cur.fetchone()
+            if not saved: raise RuntimeError('Target insertion was not verified')
+            tid=int(saved['id']);conn.commit()
+        LOG.info('TG_ADD_SAVED user_id=%s target_id=%s',uid,tid)
+        return reply('🎯 تم حفظ المنتج في حسابك برقم #'+str(tid)+' (الحساب #'+str(uid)+'). سيُجلب السعر في دورة الفحص التالية. '+e(PUBLIC_BASE+'/targets'))
+    except Exception as exc:
+        # Do not log link parameters, tokens or full SQL values.
+        LOG.error('TG_ADD_FAILED type=%s sqlstate=%s',type(exc).__name__,getattr(exc,'pgcode',None) or '-')
+        return reply('تعذر حفظ المنتج في قاعدة البيانات (TG-43). حاول مرة أخرى، وأرسل الكود للإدارة إذا تكرر.')
 
 
 def update_rule(conn,cur,uid,tid,settings,active):
@@ -520,6 +576,7 @@ PWA_SCRIPT = '''<script>if ('serviceWorker' in navigator) navigator.serviceWorke
 def install(app, module):
     global A
     A=module
+    seeda_chat.install(app, sys.modules[__name__])
 
     @app.post('/api/targets/{target_id}/settings')
     async def settings_route(target_id:int, request:Request):
@@ -625,20 +682,7 @@ def install(app, module):
 
     @app.get('/assistant',response_class=HTMLResponse)
     def assistant_page(request:Request,q:str=''):
-        q=q[:300]; results=[]; summary=''
-        if q:
-            try:
-                words,budget,results=assistant_catalog(q,12)
-                summary='بحث عن: '+(words or 'لم يتم تحديد منتج')+ (f' • الميزانية: {budget:g} BHD' if budget else '')+f' • النتائج: {len(results)}'
-                if not results and budget is not None: summary+=' • لا توجد منتجات مطابقة في الكتالوج ضمن هذه الميزانية. جرّب زيادة الميزانية أو تعديل اسم المنتج.'
-            except ValueError as exc: summary=str(exc)
-            except Exception:
-                LOG.exception('Assistant catalog search failed')
-                summary='تعذر تنفيذ البحث في قاعدة البيانات (SA-42). راجع سجل Render: Assistant catalog search failed.'
-        body=f'''<section class="hero-showcase" style="margin-bottom:20px"><h1>Saida AI — مساعد التسوق</h1><p>مساعد بحث ذكي قائم على كتالوج صيدة وقواعد الميزانية، وليس نموذج ذكاء اصطناعي توليدي. جرّب: آيفون في حدود 300 دينار.</p><form method="get" action="/assistant"><input name="q" required maxlength="300" style="width:min(100%,550px)" value="{e(q)}" placeholder="اسأل عن منتج وميزانية"><button class="btn-primary">ابحث لي</button></form><p>{e(summary)}</p></section>'''
-        if ai_enabled():
-            body += '<section class="hero-showcase" style="margin-bottom:20px"><h2>بحث بمساعدة الذكاء الاصطناعي</h2><p>اختياري للمستخدم المسجل. يُرسل نص البحث فقط إلى مزود الذكاء الاصطناعي لتحسين الكلمات؛ لا ترسل بيانات شخصية. الأسعار من كتالوج صيدة.</p><form method="post" action="/assistant/ai"><input name="question" maxlength="300" required placeholder="ماذا تريد شراءه؟"><button class="btn-primary">بحث بالذكاء الاصطناعي</button></form></section>'
-        return page(request,'مساعد التسوق',body+(catalog_cards(results) if q else ''),'assistant')
+        return RedirectResponse('/?chat=1'+('&question='+quote(q[:300]) if q else ''),303)
 
     ai_attempts=deque()
     ai_lock=threading.Lock()
@@ -706,7 +750,7 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js=r"""const CACHE='seeda-v42-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        js=r"""const CACHE='seeda-v43-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
         return Response(js,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
@@ -715,7 +759,7 @@ def install(app, module):
 
     @app.get('/seo-check',response_class=HTMLResponse,include_in_schema=False)
     def seo_check(request:Request):
-        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.2</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
+        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.3</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
 
     @app.api_route('/robots.txt',methods=['GET','HEAD'],include_in_schema=False)
     def robots():
