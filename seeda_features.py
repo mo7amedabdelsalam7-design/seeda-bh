@@ -2,6 +2,7 @@
 import html
 import sys
 import seeda_chat
+import seeda_ui
 import hmac
 import json
 import logging
@@ -23,7 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '4.3'
+RELEASE = '4.6'
 
 
 def e(value):
@@ -61,6 +62,7 @@ def sql(conn, cur, statement, params=()):
 
 def ensure_schema(conn):
     seeda_chat.schema(conn)
+    seeda_ui.ensure_schema(conn)
     cur = conn.cursor()
     pg = getattr(conn, 'kind', '') == 'pg'
     real = 'DOUBLE PRECISION' if pg else 'REAL'
@@ -430,7 +432,7 @@ def bot_command(chat, text):
                 A.send_target_telegram_alert(chat,e(exc)); return True
             found = update_rule(conn,cur,uid,int(m[2]),settings,None)
             conn.commit()
-            A.send_target_telegram_alert(chat,'تم حفظ إعداد التنبيه.' if found else 'المنتج غير موجود في حسابك.')
+            A.send_target_telegram_alert(chat,'تم حفظ إعداد التنبيه.' if found else 'ما حصلنا المنتج في حسابك.')
             return True
         if text.startswith('/compare '):
             matches = search_catalog(text[9:].strip(),limit=5)
@@ -549,11 +551,11 @@ def catalog_cards(rows):
         pic=safe_url(x.get('image_url')) or '/favicon.svg'
         sku=quote(str(x['sku']),safe='')
         out.append(f'''<article class="deal-card"><div class="deal-thumb"><img loading="lazy" src="{e(pic)}" alt="{e(x['name'])}" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='/favicon.svg'"></div><div class="deal-body"><h3 class="deal-title">{e(x['name'])}</h3><p class="deal-cat">{e(x['store_label'])} • آخر قراءة منذ {e(str(x['age_hours'])+' ساعة' if x['age_hours'] is not None else 'وقت غير متاح')}</p><p class="price-now">{float(x['current_price']):.3f} BHD</p><a class="btn-outline" href="/product/{sku}">التفاصيل وتاريخ السعر</a></div></article>''')
-    return '<div class="products-grid">'+''.join(out)+'</div>' if out else '<p>لا توجد نتائج. جرّب اسم الموديل بالإنجليزية أو كلمات أقل.</p>'
+    return '<div class="products-grid">'+''.join(out)+'</div>' if out else '<p>ما حصلنا نتائج. جرّب اسم الموديل بالإنجليزي أو كلمات أقل.</p>'
 
 
 def seo_head(active_nav, page_title):
-    paths={'home':'/','deals':'/deals','stores':'/stores','categories':'/categories','coupons':'/coupons','compare':'/compare','assistant':'/assistant'}
+    paths={'home':'/','deals':'/deals','stores':'/stores','categories':'/categories','coupons':'/coupons','compare':'/compare','assistant':'/assistant','about':'/about','privacy':'/privacy','terms':'/terms','disclaimer':'/disclaimer','feedback':'/feedback'}
     canon = '<link rel="canonical" href="'+e(PUBLIC_BASE+paths[active_nav])+'">' if active_nav in paths else ''
     # Used details and product detail set their own canonical at the route.
     robots = '<meta name="robots" content="noindex,nofollow">' if active_nav in {'targets','wishlist','notifications','admin','offers','my-used','login','register'} else ''
@@ -568,6 +570,7 @@ def install(app, module):
     global A
     A=module
     seeda_chat.install(app, sys.modules[__name__])
+    seeda_ui.install(app, sys.modules[__name__])
 
     @app.post('/api/targets/{target_id}/settings')
     async def settings_route(target_id:int, request:Request):
@@ -582,7 +585,7 @@ def install(app, module):
             if active is not None and not isinstance(active,bool): raise ValueError('حالة غير صحيحة')
             with database() as (conn,cur):
                 sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
-                if not update_rule(conn,cur,uid,target_id,settings,active): return error('المنتج غير موجود',404)
+                if not update_rule(conn,cur,uid,target_id,settings,active): return error('ما حصلنا المنتج',404)
                 conn.commit()
         except ValueError as exc: return error(str(exc))
         return {'ok':True}
@@ -596,7 +599,7 @@ def install(app, module):
             sql(conn,cur,'SELECT id FROM users WHERE id=?'+(' FOR UPDATE' if getattr(conn,'kind','')=='pg' else ''),(uid,))
             sql(conn,cur,'SELECT * FROM watched_targets WHERE id=? AND user_id=?',(target_id,uid))
             t=cur.fetchone()
-            if not t:return error('المنتج غير موجود في حسابك',404)
+            if not t:return error('ما حصلنا المنتج في حسابك',404)
             linked=A._get_linked_telegram_for_user(conn,uid);chat=str(linked.get('telegram_chat_id') or '')
             if not chat or not A.TARGET_BOT_TOKEN:return error('اربط تيليجرام أولاً وتأكد من إعدادات البوت',400)
             sql(conn,cur,"SELECT MAX(created_at) AS last_test FROM seeda_notifications WHERE user_id=? AND kind='test'",(uid,))
@@ -699,7 +702,7 @@ def install(app, module):
         with database() as (conn,cur):
             sql(conn,cur,'SELECT current_price,currency FROM watched_targets WHERE id=? AND user_id=?',(target_id,uid))
             t=cur.fetchone()
-            if not t: return error('المنتج غير موجود',404)
+            if not t: return error('ما حصلنا المنتج',404)
             sql(conn,cur,"SELECT price,checked_at FROM watched_price_logs WHERE target_id=? AND user_id=? AND source_kind='target' AND currency=? ORDER BY checked_at DESC LIMIT 90",(target_id,uid,t['currency']))
             rows=cur.fetchall()[::-1]
         return {'ok':True,'history':rows,'currency':t['currency'],'analysis':score_history([r['price'] for r in rows],t['current_price'])}
@@ -708,7 +711,7 @@ def install(app, module):
     def product_page(sku:str,request:Request):
         with database() as (conn,cur):
             sql(conn,cur,'SELECT * FROM products WHERE sku=?',(sku,)); r=cur.fetchone()
-            if not r: return HTMLResponse('المنتج غير موجود',404)
+            if not r: return HTMLResponse('ما حصلنا المنتج',404)
             sql(conn,cur,'SELECT price,recorded_at FROM price_history WHERE sku=? ORDER BY recorded_at DESC LIMIT 90',(sku,)); h=cur.fetchall()[::-1]
         analysis=score_history([x['price'] for x in h],r.get('current_price'))
         title=str(r['name']); url=safe_url(r.get('product_url')); img=safe_url(r.get('image_url')) or '/favicon.svg'
@@ -741,16 +744,16 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js=r"""const CACHE='seeda-v43-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        js=r"""const CACHE='seeda-v46-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
         return Response(js,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
     def offline():
-        return HTMLResponse('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><body style="font-family:sans-serif;background:#151D2E;color:white;padding:32px"><h1>صيدة — لا يوجد اتصال</h1><p>اتصل بالإنترنت لعرض الأسعار المحدثة.</p><a style="color:white" href="/">إعادة المحاولة</a></body></html>')
+        return HTMLResponse('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><body style="font-family:sans-serif;background:#151D2E;color:white;padding:32px"><h1>صيدة — ما في اتصال</h1><p>اتصل بالإنترنت عشان تشوف الأسعار المحدثة.</p><a style="color:white" href="/">إعادة المحاولة</a></body></html>')
 
     @app.get('/seo-check',response_class=HTMLResponse,include_in_schema=False)
     def seo_check(request:Request):
-        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.3</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
+        return HTMLResponse("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='robots' content='noindex'><h1>فحص مسارات صيدة — V4.6</h1><p>النتائج التالية تقيس استجابة الخادم، وليست تأكيداً للأرشفة في جوجل.</p><ul id='out'></ul><script>for(const path of ['/robots.txt','/sitemap.xml','/sitemap-public.xml']){const li=document.createElement('li');document.getElementById('out').append(li);li.textContent=path+' ...';fetch(path,{cache:'no-store'}).then(async r=>{const body=await r.text();const valid=path.endsWith('.txt')?body.includes('User-agent:'):!new DOMParser().parseFromString(body,'application/xml').querySelector('parsererror')&&/sitemapindex|urlset/.test(body);li.textContent=path+' — HTTP '+r.status+' — '+(r.ok&&valid?'صحيح':'استجابة غير متوقعة');}).catch(()=>li.textContent=path+' — تعذر الاتصال');}</script></html>",headers={'Cache-Control':'no-store'})
 
     @app.api_route('/robots.txt',methods=['GET','HEAD'],include_in_schema=False)
     def robots():
@@ -778,7 +781,7 @@ def install(app, module):
         except Exception:
             LOG.exception('Sitemap used listings unavailable; serving public pages only')
             ids=[]
-        return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/compare','/assistant']+['/used/'+str(x['id']) for x in ids])
+        return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/compare','/about','/feedback','/privacy','/terms','/disclaimer']+['/used/'+str(x['id']) for x in ids])
 
     @app.api_route('/sitemap-products/{n}.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap_products(n:int):
@@ -835,7 +838,7 @@ def install(app, module):
                 actions=f'<button class="btn-primary" data-offer="{e(r["id"])}" data-state="accepted">قبول مبدئي</button> <button class="btn-outline" data-offer="{e(r["id"])}" data-state="rejected">رفض</button>'
             cards.append(f'<section class="hero-showcase" style="margin:10px 0"><h3>{e(r["title"])}</h3><p>{float(r["amount"]):.3f} BHD — {e({"pending":"قيد الانتظار","accepted":"مقبول مبدئياً","rejected":"مرفوض"}.get(r["state"],r["state"]))}</p><p>{e(r["note"])}</p><a href="/used/{int(r["listing_id"])}">عرض الإعلان</a>{actions}</section>')
         script='''<script>document.querySelectorAll('[data-offer]').forEach(b=>b.onclick=async()=>{let r=await fetch('/api/offers/'+b.dataset.offer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:b.dataset.state})});let d=await r.json();if(d.ok)location.reload();else alert(d.error);});</script>'''
-        return private_page(request,'عروض المستعمل','<h1>عروض الأسعار</h1><p>القبول مبدئي فقط؛ صيدة لا تنفذ الدفع أو التسليم.</p>'+(''.join(cards) or '<p>لا توجد عروض بعد.</p>'),'offers',script)
+        return private_page(request,'عروض المستعمل','<h1>عروض الأسعار</h1><p>القبول مبدئي فقط؛ صيدة لا تنفذ الدفع أو التسليم.</p>'+(''.join(cards) or '<p>ما في عروض للحين.</p>'),'offers',script)
 
     @app.post('/api/offers/{offer_id}')
     async def offer_response(offer_id:str,request:Request):
@@ -897,6 +900,7 @@ def install(app, module):
         report_rows=[[f'<a href="/used/{r["listing_id"]}">#{r["listing_id"]}</a>',e(r['reason']),f'<button class="btn-outline" data-report="{e(r["id"])}">إغلاق</button>'] for r in reports]
         body=f'''<section class="hero-showcase"><h1>إدارة صيدة</h1><form method="post" action="/admin/logout"><button class="btn-outline">خروج الإدارة</button></form><div class="products-grid">{stat_html}</div><p>تيليجرام (عملية الويب): {e(A._TG_CONNECTION_STATE)}</p><h2>صحة المراقبة</h2>{table(['المهمة','آخر تشغيل','النتيجة'],[[e(r['name']),e(A.format_time_ago(r['checked_at'])),e(r['detail'])] for r in health])}<h2>نتائج آخر فحص لكل متجر</h2>{table(['المتجر','العدد','نجاح آخر فحص','آخر محاولة'],[[e(r['store']),e(r['n']),e(r['good']),e(A.format_time_ago(r['latest']))] for r in stores])}<h2>محاولات غير ناجحة حديثة</h2>{table(['المتجر','الحالة','آخر محاولة'],[[e(r['store_name']),e(r['last_status']),e(A.format_time_ago(r['last_checked_at']))] for r in failures])}<h2>بلاغات المستعمل</h2>{table(['الإعلان','السبب','الإجراء'],report_rows)}</section>'''
         script='''<script>document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST'});if(r.ok)location.reload();});</script>'''
+        body+= '<section class="hero-showcase">'+seeda_ui.admin_feedback(sys.modules[__name__])+'</section>'
         result=page(request,'لوحة الإدارة',body,'admin',script);result.headers['Cache-Control']='no-store';return result
 
     @app.post('/admin/reports/{rid}/close')

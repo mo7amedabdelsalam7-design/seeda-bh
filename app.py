@@ -1,6 +1,7 @@
 import html
 import sys
 import seeda_features as sf
+import seeda_ui
 import hashlib
 import hmac
 import ipaddress
@@ -2728,7 +2729,7 @@ def _get_user_targets(user_id: int) -> list[dict[str, Any]]:
             d["current_price_fmt"] = (
                 f"{float(d['current_price']):.3f} {html.escape(str(d.get('currency') or 'BHD'))}"
                 if d.get("current_price") is not None
-                else "جاري الجلب"
+                else "قاعدين نجلب البيانات"
             )
             rows.append(d)
         return rows
@@ -3114,7 +3115,7 @@ def api_targets_history(target_id: int, request: Request):
         cur = conn.cursor()
         cur.execute(_sql(conn, "SELECT id FROM watched_targets WHERE id = ? AND user_id = ?"), (target_id, uid))
         if not cur.fetchone():
-            return JSONResponse(status_code=404, content={"ok": False, "error": "المنتج غير موجود"})
+            return JSONResponse(status_code=404, content={"ok": False, "error": "ما حصلنا المنتج"})
         cur.execute(_sql(conn, "SELECT price, currency, checked_at FROM watched_price_logs WHERE target_id = ? AND user_id = ? AND source_kind = 'target' ORDER BY checked_at DESC LIMIT 30"), (target_id, uid))
         return {"ok": True, "items": [_row_to_dict(r) for r in cur.fetchall()]}
     finally:
@@ -3173,13 +3174,13 @@ def page_targets(request: Request):
     body = f"""
     <section class="wishlist-banner">
         <div>
-            <div class="hero-badge" style="margin-bottom:8px;">🎯 استهداف ومراقبة منتج • ربط تيليجرام الذكي</div>
-            <h1 class="sec-title" style="font-size:1.55rem;">رادار مراقبة الأسعار من أي متجر</h1>
+            <div class="hero-badge" style="margin-bottom:8px;">🎯 استهدف اللي تبيه • تنبيهات تيليجرام</div>
+            <h1 class="sec-title" style="font-size:1.55rem;">رادار صيدة لمراقبة الأسعار</h1>
             <div class="sec-sub">أولاً اربط حسابك ببوت تيليجرام، ثم الصق رابط أي منتج لنجلب اسمه وصورته وسعره ونراقبه لك تلقائياً (حد أقصى {MAX_TARGET_PRODUCTS_PER_USER} منتجات).</div>
         </div>
         <div class="sec-head-actions">
             <span class="tag-pill" id="targetsQuotaPill">0 / {MAX_TARGET_PRODUCTS_PER_USER} منتجات</span>
-            <button type="button" id="runCheckNowBtn" class="btn-outline">🔄 فحص الأسعار الآن</button>
+            <button type="button" id="runCheckNowBtn" class="btn-outline">🔄 افحص الأسعار الحين</button>
         </div>
     </section>
 
@@ -3367,7 +3368,7 @@ def page_targets(request: Request):
                 _tgLinked = false;
                 showToast('تم فصل حساب تيليجرام');
             } catch (err) {
-                showToast('⚠️ تعذر فصل الحساب، حاول مرة أخرى');
+                showToast('⚠️ تعذر فصل الحساب، جرّب مرة ثانية');
             } finally {
                 _tgUnlinkBusy = false;
                 this.disabled = false;
@@ -3478,7 +3479,7 @@ def page_targets(request: Request):
                     await loadTargets();
                 }
             } catch (err) {
-                showToast('⚠️ تعذر الاتصال، حاول مرة أخرى');
+                showToast('⚠️ تعذر الاتصال، جرّب مرة ثانية');
             } finally {
                 this.disabled = false;
                 urlInp.disabled = false;
@@ -3518,7 +3519,7 @@ def page_targets(request: Request):
             const res = await fetch('/api/targets/' + id + '/delete', { method: 'POST' });
             const d = await res.json();
             if (d.ok) {
-                showToast('تم حذف المنتج من المراقبة');
+                showToast('انحذف المنتج من المراقبة');
                 await loadTargets();
             }
         }
@@ -3535,7 +3536,7 @@ def page_targets(request: Request):
                 } else { showToast('⚠️ ' + (d.error || 'تعذر الفحص')); }
             } finally {
                 this.disabled = false;
-                this.textContent = '🔄 فحص الأسعار الآن';
+                this.textContent = '🔄 افحص الأسعار الحين';
             }
         });
 
@@ -3608,7 +3609,7 @@ def build_header_auth_html(user: Optional[dict]) -> str:
         <a href="/login/google" class="btn-primary">دخول بقوقل</a>
         <a href="/login" class="btn-outline">دخول</a>
         """
-    safe_name = html.escape(user.get("name") or "هلا بيك")
+    safe_name = html.escape(user.get("name") or "هلا فيك")
     return f"""
         <a href="/used/new" class="btn-primary">+ بيع مستعمل</a>
         <a href="/my-used" class="btn-outline">📦 إعلاناتي</a>
@@ -4371,7 +4372,7 @@ async def api_wishlist_toggle(request: Request):
         return {"ok": True, "saved": saved}
     except Exception as exc:
         logging.exception("Wishlist update failed")
-        return JSONResponse(status_code=500, content={"ok": False, "error": "تعذر حفظ المفضلة. حاول مرة أخرى."})
+        return JSONResponse(status_code=500, content={"ok": False, "error": "تعذر حفظ المفضلة. جرّب مرة ثانية."})
     finally:
         conn.close()
 
@@ -4584,7 +4585,7 @@ def render_layout(
     auth_buttons_html = build_header_auth_html(user)
 
     return f"""<!DOCTYPE html>
-<html lang="ar" dir="rtl" data-theme="dark">
+<html lang="ar-BH" dir="rtl" data-theme="dark">
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -6034,6 +6035,7 @@ def render_layout(
             }}
         }}
     </style>
+    {seeda_ui.CSS}
 </head>
 <body>
     <header class="navbar">
@@ -6042,7 +6044,7 @@ def render_layout(
                 {logo_visual}
                 <div class="brand-text">
                     <div class="brand-title"><span>صيدة</span> 🎯</div>
-                    <div class="brand-sub">لقطات وتاريخ أسعار البحرين (BHD)</div>
+                    <div class="brand-sub">صيد الأسعار في البحرين (BHD)</div>
                 </div>
             </a>
 
@@ -6098,59 +6100,7 @@ def render_layout(
         </div>
     </div>
 
-    <footer>
-        <div class="container">
-            <div class="footer-grid">
-                <div class="footer-col">
-                    <div class="brand-link" style="margin-bottom:10px;">
-                        {logo_visual}
-                        <div class="brand-text">
-                            <div class="brand-title"><span>صيدة</span> 🎯</div>
-                            <div class="brand-sub">لقطات وسوق البحرين أول بأول</div>
-                        </div>
-                    </div>
-                    <p style="font-size:0.85rem; color:var(--text-secondary); line-height:1.7;">
-                        منصتك البحرينية الذكية لمتابعة الأسعار وصيد الخصومات الحقيقية بالدينار البحريني (BHD / د.ب)، بالإضافة لسوق المستعمل الموثق بين أهل البحرين.
-                    </p>
-                </div>
-
-                <div class="footer-col">
-                    <h4>أبرز المتاجر المراقبة</h4>
-                    <ul>
-                        <li><a href="/deals?store=noon_bh">🟡 نون البحرين</a></li>
-                        <li><a href="/deals?store=namshi_bh">🖤 نمشي البحرين</a></li>
-                        <li><a href="/deals?store=extra_bh">🔵 إكسترا البحرين</a></li>
-                        <li><a href="/deals?store=microless_bh">🟠 ميكروليس البحرين</a></li>
-                        <li><a href="/deals?store=lulu_bh">🟩 لولو هايبرماركت البحرين</a></li>
-                        <li><a href="/deals?store=talabat_mart_bh">🧡 طلبات مارت البحرين</a></li>
-                        <li><a href="/stores">🏬 چوف كل المتاجر (33 متجر) ←</a></li>
-                    </ul>
-                </div>
-
-                <div class="footer-col">
-                    <h4>روابط سريعة</h4>
-                    <ul>
-                        <li><a href="/deals?real_only=1">🔥 صيدات حقيقية بس</a></li>
-                        <li><a href="/deals?drop_24h=1">⚡ هبوط آخر 24 ساعة</a></li>
-                        <li><a href="/used">♻️ سوق المستعمل في البحرين</a></li>
-                        <li><a href="/used/new">➕ اعرض غرضك المستعمل للبيع</a></li>
-                        <li><a href="/coupons">🎟️ كوبونات الخصم</a></li>
-                        <li><a href="{TELEGRAM_CHANNEL_URL}" target="_blank">✈️ قناة التيليجرام</a></li>
-                    </ul>
-                </div>
-
-                <div class="footer-col">
-                    <h4>🛡️ تنويه مهم</h4>
-                    <p style="font-size:0.82rem; color:var(--text-secondary); line-height:1.7;">
-                        الأسعار وتوفر المنتجات يتحدثون باستمرار. في قسم المستعمل، افحص الغرض بنفسك قبل الدفع ولا تحوّل أي مبالغ مسبقة قبل المعاينة.
-                    </p>
-                </div>
-            </div>
-            <div class="footer-bottom">
-                © 2026 صيدة 🎯 — كل الحقوق محفوظة | مملكة البحرين (BHD)
-            </div>
-        </div>
-    </footer>
+    {seeda_ui.footer(logo_visual, TELEGRAM_CHANNEL_URL, html.escape)}
 
     <script>
         (function() {{
@@ -6572,10 +6522,10 @@ def page_home(request: Request):
     body = f"""
     <section class="hero-box">
         <div>
-            <div class="hero-badge"><span class="live-dot"></span> صيدة البحرين • متابعة فورية للأسعار + سوق المستعمل</div>
-            <h1 class="hero-title">أقوى صيدات البحرين... <span>أول ما تنزل 🎯</span></h1>
+            <div class="hero-badge"><span class="live-dot"></span> صيدة البحرين • متابعة الأسعار وسوق المستعمل</div>
+            <h1 class="hero-title">أقوى صيدات البحرين… <span>أول ما تنزل 🎯</span></h1>
             <p class="hero-desc">
-                نراقب الأسعار بالدينار البحريني (BHD / د.ب) في متاجر البحرين ونوريك تاريخ السعر عشان تعرف إذا الخصم صج يسوى، وكمان تقدر تبيع وتشتري مستعمل بأمان.
+                نراقب الأسعار بالدينار البحريني (BHD / د.ب) في متاجر البحرين ونوريك تاريخ السعر عشان تعرف إذا الخصم صج يسوى، وتقدر بعد تبيع وتشتري مستعمل بأمان.
             </p>
             <div class="hero-cta-group">
                 <a href="/deals?real_only=1" class="btn-primary">🔥 الصيدات الحقيقية</a>
@@ -6585,7 +6535,7 @@ def page_home(request: Request):
             </div>
             <div class="hero-stats">
                 <div class="stat-item"><strong id="statTotal">--</strong><span id="statTotalSub">منتج متوفر في البحرين</span></div>
-                <div class="stat-item"><strong id="statReal" style="color:var(--bh-green);">--</strong><span>خوش صيدة مؤكدة</span></div>
+                <div class="stat-item"><strong id="statReal" style="color:var(--bh-green);">--</strong><span>خوش صيدة حسب القراءات</span></div>
                 <div class="stat-item"><strong id="statUsed" style="color:var(--bh-cyan);">--</strong><span>إعلان مستعمل نشط</span></div>
                 <div class="stat-item"><strong id="statUpdated" style="font-size:1rem;">--</strong><span>آخر تحديث للأسعار</span></div>
             </div>
@@ -6594,9 +6544,9 @@ def page_home(request: Request):
         <div class="hero-showcase">
             <div class="showcase-orb-banner">
                 <div class="showcase-orb-info">
-                    <span class="tag-pill">شغال 24/7</span>
+                    <span class="tag-pill">متابعة دورية</span>
                     <div style="font-weight:900; font-size:1rem; line-height:1.35;">رادار صيدة الذكي 🎯</div>
-                    <div style="font-size:0.78rem; color:var(--text-secondary);">اضغط على اللوجو ودش على الصيدات الصجية</div>
+                    <div style="font-size:0.78rem; color:var(--text-secondary);">اضغط على شعار صيدة ودش على الصيدات الصجية</div>
                 </div>
                 <a href="/deals?real_only=1" class="seeda-animated-orb" title="لوجو صيدة المتحرك — چوف الصيدات">
                     {orb_logo_html}
@@ -6618,8 +6568,8 @@ def page_home(request: Request):
             </div>
             <div class="showcase-row">
                 <div>
-                    <div style="font-weight:800; font-size:0.9rem;">3. تنبيهات سريعة على تيليجرام</div>
-                    <div style="font-size:0.78rem; color:var(--text-secondary);">أول ما يطيح السعر يوصلك الخبر بالصورة</div>
+                    <div style="font-weight:800; font-size:0.9rem;">3. تنبيهات على تيليجرام</div>
+                    <div style="font-size:0.78rem; color:var(--text-secondary);">إذا رصدنا نزول السعر، يوصلك الخبر حسب إعداداتك</div>
                 </div>
                 <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" style="color:#38BDF8; font-weight:800; font-size:0.84rem;">دش الحين ↗</a>
             </div>
@@ -6728,7 +6678,7 @@ def page_home(request: Request):
                 const prodData = await prodRes.json();
                 const grid = document.getElementById('homeDealsGrid');
                 if (!prodData.items.length) {
-                    grid.innerHTML = '<p style="color:var(--text-secondary);">ما في منتجات مسجلة الحين، شغّل الكوليكتور عشان يبدأ يجمع.</p>';
+                    grid.innerHTML = '<p style="color:var(--text-secondary);">ما حصلنا منتجات مسجلة للحين، جرّب مرة ثانية بعدين.</p>';
                 } else {
                     grid.innerHTML = prodData.items.map(renderProductCard).join('');
                 }
