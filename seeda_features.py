@@ -439,7 +439,7 @@ def bot_command(chat, text):
         if text.startswith('/compare '):
             matches = search_catalog(text[9:].strip(),limit=5)
             msg = '\n'.join(f'{e(x["name"][:80])} — {float(x["current_price"]):.3f} BHD ({e(x["store_label"])})' for x in matches)
-            A.send_target_telegram_alert(chat,(msg or 'لا توجد نتائج مطابقة')+'\nقارن المواصفات وتاريخ القراءة قبل الشراء. '+e(PUBLIC_BASE+'/compare'))
+            A.send_target_telegram_alert(chat,(msg or 'لا توجد نتائج مطابقة')+'\nراجع تفاصيل المنتج وتاريخ السعر قبل الشراء. '+e(PUBLIC_BASE+'/deals'))
             return True
         A.send_target_telegram_alert(chat,'أرسل رابط منتج أو /add متبوعاً بالرابط أو /help لعرض الأوامر.')
         return True
@@ -557,11 +557,11 @@ def catalog_cards(rows):
 
 
 def seo_head(active_nav, page_title):
-    paths={'home':'/','deals':'/deals','stores':'/stores','categories':'/categories','coupons':'/coupons','compare':'/compare','assistant':'/assistant','about':'/about','privacy':'/privacy','terms':'/terms','disclaimer':'/disclaimer','feedback':'/feedback'}
+    paths={'home':'/','deals':'/deals','stores':'/stores','categories':'/categories','coupons':'/coupons','assistant':'/assistant','about':'/about','privacy':'/privacy','terms':'/terms','disclaimer':'/disclaimer','feedback':'/feedback'}
     canon = '<link rel="canonical" href="'+e(PUBLIC_BASE+paths[active_nav])+'">' if active_nav in paths else ''
     # Used details and product detail set their own canonical at the route.
-    robots = '<meta name="robots" content="noindex,nofollow">' if active_nav in {'targets','wishlist','notifications','admin','offers','my-used','login','register'} else ''
-    desc = e(str(page_title)+' — صيدة البحرين لمقارنة العروض ومراقبة تاريخ الأسعار بالدينار البحريني.')
+    robots = '<meta name="robots" content="noindex,nofollow">' if active_nav in {'targets','wishlist','notifications','admin','offers','my-used','login','register','me','messages','profile'} else ''
+    desc = e(str(page_title)+' — صيدة البحرين لاكتشاف العروض ومراقبة تاريخ الأسعار بالدينار البحريني.')
     return f'<meta name="description" content="{desc}"><meta property="og:title" content="{e(page_title)} | صيدة"><meta property="og:description" content="{desc}"><meta name="theme-color" content="#CE1126"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/pwa-icon/192.png">{canon}{robots}'
 
 
@@ -658,25 +658,17 @@ def install(app, module):
             sql(conn,cur,'SELECT * FROM seeda_notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100',(uid,))
             rows=cur.fetchall()
         cards=[]
+        icons={'message':'💬','used_offer':'🤝','listing':'📦','price':'🎯','test':'🧪','system':'✨'}
         for r in rows:
-            link=safe_url(r.get('link')) or (r['link'] if str(r.get('link') or '').startswith('/offers') else '')
-            cards.append('<section class="hero-showcase" style="margin:12px 0"><strong>'+('🔴 ' if r['read_at'] is None else '')+e(r['title'])+'</strong><p style="white-space:pre-line">'+e(r['body'])+'</p><small>'+e(A.format_time_ago(r['created_at']))+'</small>'+ (f'<a class="btn-outline" href="{e(link)}">عرض التفاصيل</a>' if link else '')+'</section>')
-        return private_page(request,'الإشعارات','<h1>مركز الإشعارات</h1><button class="btn-outline" id="readAll">تحديد الكل كمقروء</button>'+(''.join(cards) or '<p>لا توجد إشعارات بعد.</p>'),'notifications','''<script>document.getElementById('readAll').onclick=async()=>{let r=await fetch('/api/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(r.ok)location.reload();};</script>''')
+            raw_link=str(r.get('link') or '')
+            link=safe_url(raw_link) or (raw_link if raw_link.startswith('/') and not raw_link.startswith('//') else '')
+            icon=icons.get(str(r.get('kind') or ''),'🔔')
+            cards.append('<article class="notification-page-card '+('is-unread' if r['read_at'] is None else '')+'"><div class="notification-page-icon">'+icon+'</div><div class="notification-page-copy"><strong>'+e(r['title'])+'</strong><p>'+e(r['body'])+'</p><small>'+e(A.format_time_ago(r['created_at']))+'</small>'+(f'<a class="btn-outline" href="{e(link)}">عرض التفاصيل</a>' if link else '')+'</div></article>')
+        return private_page(request,'الإشعارات','<section class="notifications-page"><div class="notifications-page-head"><div><span class="eyebrow">كل جديد في حسابك</span><h1>مركز الإشعارات 🔔</h1><p>رسائلك وعروضك وتحديثات إعلاناتك في مكان واحد.</p></div><button class="btn-outline" id="readAll">تحديد الكل كمقروء</button></div><div class="notification-page-list">'+(''.join(cards) or '<p class="muted">لا توجد إشعارات بعد.</p>')+'</div></section>','notifications','''<script>document.getElementById('readAll').onclick=async()=>{let r=await fetch('/api/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(r.ok)location.reload();};</script>''')
 
-    @app.get('/compare',response_class=HTMLResponse)
-    def compare_page(request:Request,q:str='',budget:str=''):
-        q=q[:160]; rows=[]; msg=''
-        try:
-            max_price=number(budget)
-            if q.strip(): rows=search_catalog(q,max_price)
-        except ValueError as exc: msg=e(exc)
-        body=f'''<section class="hero-showcase" style="margin-bottom:20px"><h1>مقارنة أسعار المتاجر</h1><p>نتائج من كتالوج صيدة، مرتبة بالسعر. تأكد من تطابق السعة والموديل والضمان قبل الشراء؛ السعر قد يكون غير محدث.</p><form method="get" action="/compare" style="display:flex;gap:8px;flex-wrap:wrap"><input name="q" maxlength="160" value="{e(q)}" placeholder="اسم أو رقم الموديل" required><input name="budget" type="number" min="0.001" step="0.001" value="{e(budget)}" placeholder="حد السعر BHD"><button class="btn-primary">قارن الأسعار</button></form><p>{msg}</p></section>'''
-        return page(request,'مقارنة الأسعار',body+(catalog_cards(rows) if q else ''),'compare')
-
-    @app.get('/api/compare')
-    def compare_api(q:str='',budget:float|None=None):
-        try: return {'ok':True,'items':search_catalog(q[:160],number(budget)),'match_type':'keyword_candidates'}
-        except ValueError as exc:return error(str(exc))
+    @app.get('/compare')
+    def compare_redirect():
+        return RedirectResponse('/deals',status_code=301)
 
     @app.get('/assistant',response_class=HTMLResponse)
     def assistant_page(request:Request,q:str=''):
@@ -721,7 +713,7 @@ def install(app, module):
         title=str(r['name']); url=safe_url(r.get('product_url')); img=safe_url(r.get('image_url')) or '/favicon.svg'
         score='بيانات غير كافية' if analysis['score'] is None else f'{analysis["score"]}/100 — {analysis["label"]}'
         lines=[[e(time.strftime('%Y-%m-%d %H:%M',time.gmtime(float(x['recorded_at'])))),f'{float(x["price"]):.3f} BHD'] for x in h[-30:][::-1]]
-        body=f'''<section class="hero-box"><div><h1>{e(title)}</h1><p>{e(A.STORE_META.get(r.get('store'),{}).get('label',r.get('store')))}</p><h2>{float(r['current_price']):.3f} BHD</h2><p>آخر قراءة: {e(A.format_time_ago(r.get('updated_at')))}</p><p>مؤشر الصيدة: {e(score)}</p><p>يعتمد على القراءات التاريخية وليس ضماناً للسعر الحالي.</p>{f'<a class="btn-primary" href="{e(url)}" rel="noopener" target="_blank">فتح المنتج</a>' if url else ''}<a class="btn-outline" href="/compare?q={quote(title[:160])}">قارن</a><a class="btn-outline" href="/targets?url={quote(url,safe='')}">راقب السعر</a></div><img src="{e(img)}" alt="{e(title)}" style="max-height:280px;max-width:100%;object-fit:contain"></section><section class="hero-showcase"><h2>تاريخ الأسعار (UTC)</h2>{table(['التاريخ','السعر'],lines)}</section>'''
+        body=f'''<section class="hero-box"><div><h1>{e(title)}</h1><p>{e(A.STORE_META.get(r.get('store'),{}).get('label',r.get('store')))}</p><h2>{float(r['current_price']):.3f} BHD</h2><p>آخر قراءة: {e(A.format_time_ago(r.get('updated_at')))}</p><p>مؤشر الصيدة: {e(score)}</p><p>يعتمد على القراءات التاريخية وليس ضماناً للسعر الحالي.</p>{f'<a class="btn-primary" href="{e(url)}" rel="noopener" target="_blank">فتح المنتج</a>' if url else ''}<a class="btn-outline" href="/targets?url={quote(url,safe='')}">راقب السعر</a></div><img src="{e(img)}" alt="{e(title)}" style="max-height:280px;max-width:100%;object-fit:contain"></section><section class="hero-showcase"><h2>تاريخ الأسعار (UTC)</h2>{table(['التاريخ','السعر'],lines)}</section>'''
         markup=A.render_layout(title,'product',body,user=A.get_current_user(request))
         schema={'@context':'https://schema.org','@type':'Product','name':title,'sku':sku,'url':PUBLIC_BASE+'/product/'+quote(sku,safe='')}
         if img.startswith('http'): schema['image']=img
@@ -761,7 +753,7 @@ def install(app, module):
 
     @app.api_route('/robots.txt',methods=['GET','HEAD'],include_in_schema=False)
     def robots():
-        return Response('User-agent: *\nDisallow: /api/\nDisallow: /admin\nDisallow: /targets\nDisallow: /wishlist\nDisallow: /notifications\nDisallow: /offers\nDisallow: /my-used\nDisallow: /auth/\nDisallow: /login\nDisallow: /logout\nDisallow: /register\nSitemap: '+PUBLIC_BASE+'/sitemap.xml\n',media_type='text/plain')
+        return Response('User-agent: *\nDisallow: /api/\nDisallow: /admin\nDisallow: /targets\nDisallow: /wishlist\nDisallow: /notifications\nDisallow: /messages\nDisallow: /profile\nDisallow: /me\nDisallow: /offers\nDisallow: /my-used\nDisallow: /auth/\nDisallow: /login\nDisallow: /logout\nDisallow: /register\nSitemap: '+PUBLIC_BASE+'/sitemap.xml\n',media_type='text/plain')
 
     @app.api_route('/sitemap.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap():
@@ -785,7 +777,7 @@ def install(app, module):
         except Exception:
             LOG.exception('Sitemap used listings unavailable; serving public pages only')
             ids=[]
-        return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/compare','/about','/feedback','/privacy','/terms','/disclaimer']+['/used/'+str(x['id']) for x in ids])
+        return sitemap_urls(['/','/deals','/stores','/categories','/coupons','/used','/about','/feedback','/privacy','/terms','/disclaimer']+['/used/'+str(x['id']) for x in ids])
 
     @app.api_route('/sitemap-products/{n}.xml',methods=['GET','HEAD'],include_in_schema=False)
     def sitemap_products(n:int):
@@ -811,10 +803,14 @@ def install(app, module):
             sql(conn,cur,"SELECT COUNT(*) AS n FROM seeda_used_offers WHERE buyer_id=? AND created_at>?",(uid,time.time()-3600))
             if cur.fetchone()['n']>=10:return error('بلغت حد العروض خلال الساعة',429)
             oid=secrets.token_hex(16)
-            sql(conn,cur,'INSERT INTO seeda_used_offers(id,listing_id,buyer_id,seller_id,amount,note,created_at) VALUES (?,?,?,?,?,?,?)',(oid,listing_id,uid,r['user_id'],amount,note,time.time()))
-            notice(conn,cur,r['user_id'],'used_offer','عرض سعر جديد',f'{r["title"]}\n{amount:.3f} BHD','/offers')
+            now=time.time()
+            thread_id=seeda_v5.get_or_create_thread(conn,cur,listing_id,uid,r['user_id'])
+            sql(conn,cur,'INSERT INTO seeda_used_offers(id,listing_id,buyer_id,seller_id,amount,note,created_at) VALUES (?,?,?,?,?,?,?)',(oid,listing_id,uid,r['user_id'],amount,note,now))
+            sql(conn,cur,'''INSERT INTO v5_messages(id,thread_id,sender_id,body,created_at,message_type,offer_id)
+                VALUES (?,?,?,?,?,'offer',?)''',(secrets.token_hex(16),thread_id,uid,note or 'عرض سعر جديد',now,oid))
+            notice(conn,cur,r['user_id'],'used_offer','عرض سعر جديد',f'{r["title"]}\n{amount:.3f} BHD','/messages/'+thread_id)
             conn.commit()
-        return {'ok':True}
+        return {'ok':True,'thread_id':thread_id}
 
     @app.post('/api/used/{listing_id}/report')
     async def used_report(listing_id:int,request:Request):
@@ -856,7 +852,11 @@ def install(app, module):
             if not r:return error('العرض غير متاح',404)
             sql(conn,cur,"UPDATE seeda_used_offers SET state=? WHERE id=? AND seller_id=? AND state='pending'",(state,offer_id,uid))
             if cur.rowcount!=1:return error('تمت معالجة العرض سابقاً',409)
-            notice(conn,cur,r['buyer_id'],'used_offer','تم تحديث عرضك','تم قبول العرض مبدئياً' if state=='accepted' else 'تم رفض العرض','/offers');conn.commit()
+            sql(conn,cur,'SELECT id FROM v5_threads WHERE listing_id=? AND buyer_id=? AND seller_id=?',(r['listing_id'],r['buyer_id'],r['seller_id']))
+            thread=cur.fetchone()
+            link='/messages/'+str(thread['id']) if thread else '/offers'
+            notice(conn,cur,r['buyer_id'],'used_offer','تم تحديث عرضك','تم قبول العرض مبدئياً' if state=='accepted' else 'تم رفض العرض',link)
+            conn.commit()
         return {'ok':True}
 
     def admin_ok(request):
@@ -892,33 +892,103 @@ def install(app, module):
     @app.get('/admin',response_class=HTMLResponse)
     def admin_page(request:Request):
         if not admin_ok(request):
-            r=page(request,'دخول الإدارة','<section class="hero-showcase"><h1>لوحة إدارة صيدة</h1><form action="/admin/login" method="post"><input type="password" name="key" required autocomplete="current-password" placeholder="مفتاح الإدارة"><button class="btn-primary">دخول</button></form></section>','admin');r.headers['Cache-Control']='no-store';return r
+            result=page(request,'دخول الإدارة','<section class="admin-login-card"><div class="admin-login-icon">🛡️</div><h1>لوحة إدارة صيدة</h1><p>أدخل مفتاح الإدارة للوصول إلى أدوات التحكم.</p><form action="/admin/login" method="post"><input type="password" name="key" required autocomplete="current-password" placeholder="مفتاح الإدارة"><button class="btn-primary">دخول آمن</button></form></section>','admin')
+            result.headers['Cache-Control']='no-store'
+            return result
         with database() as (conn,cur):
             stats=[]
-            for label,stmt in [('المستخدمون','SELECT COUNT(*) AS n FROM users'),('المنتجات','SELECT COUNT(*) AS n FROM products'),('الاستهداف النشط','SELECT COUNT(*) AS n FROM watched_targets WHERE is_active=1'),('ربط تيليجرام','SELECT COUNT(*) AS n FROM user_telegram_links'),('تنبيهات قيد الإرسال',"SELECT COUNT(*) AS n FROM seeda_notifications WHERE delivery_state='pending'"),('بلاغات مفتوحة',"SELECT COUNT(*) AS n FROM seeda_used_reports WHERE state='open'")]:
-                cur.execute(stmt);stats.append((label,cur.fetchone()['n']))
-            cur.execute("SELECT COALESCE(store_name,'غير معروف') AS store,COUNT(*) AS n,SUM(CASE WHEN last_status IN ('ok','catalog') THEN 1 ELSE 0 END) AS good,MAX(last_checked_at) AS latest FROM watched_targets WHERE is_active=1 GROUP BY store_name ORDER BY n DESC"); stores=cur.fetchall()
-            cur.execute("SELECT store_name,last_status,last_checked_at FROM watched_targets WHERE last_status NOT IN ('ok','catalog') ORDER BY last_checked_at DESC LIMIT 40"); failures=cur.fetchall()
-            cur.execute('SELECT * FROM seeda_monitor_health'); health=cur.fetchall()
-            cur.execute("SELECT id,listing_id,reason FROM seeda_used_reports WHERE state='open' ORDER BY created_at DESC LIMIT 50"); reports=cur.fetchall()
-        stat_html=''.join(f'<div class="stat-item"><strong>{n}</strong><span>{e(label)}</span></div>' for label,n in stats)
-        report_rows=[[f'<a href="/used/{r["listing_id"]}">#{r["listing_id"]}</a>',e(r['reason']),f'<button class="btn-outline" data-report="{e(r["id"])}">إغلاق</button>'] for r in reports]
-        body=f'''<section class="hero-showcase"><h1>إدارة صيدة</h1><form method="post" action="/admin/logout"><button class="btn-outline">خروج الإدارة</button></form><div class="products-grid">{stat_html}</div><p>تيليجرام (عملية الويب): {e(A._TG_CONNECTION_STATE)}</p><h2>صحة المراقبة</h2>{table(['المهمة','آخر تشغيل','النتيجة'],[[e(r['name']),e(A.format_time_ago(r['checked_at'])),e(r['detail'])] for r in health])}<h2>نتائج آخر فحص لكل متجر</h2>{table(['المتجر','العدد','نجاح آخر فحص','آخر محاولة'],[[e(r['store']),e(r['n']),e(r['good']),e(A.format_time_ago(r['latest']))] for r in stores])}<h2>محاولات غير ناجحة حديثة</h2>{table(['المتجر','الحالة','آخر محاولة'],[[e(r['store_name']),e(r['last_status']),e(A.format_time_ago(r['last_checked_at']))] for r in failures])}<h2>بلاغات المستعمل</h2>{table(['الإعلان','السبب','الإجراء'],report_rows)}</section>'''
-        script='''<script>document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST'});if(r.ok)location.reload();});</script>'''
-        body+= '<section class="hero-showcase">'+seeda_ui.admin_feedback(sys.modules[__name__])+'</section>'
-        body+=seeda_v5.admin_panel()
-        result=page(request,'لوحة الإدارة',body,'admin',script);result.headers['Cache-Control']='no-store';return result
+            for label,stmt in [
+                ('المستخدمون','SELECT COUNT(*) AS n FROM users'),
+                ('المنتجات','SELECT COUNT(*) AS n FROM products'),
+                ('الاستهداف النشط','SELECT COUNT(*) AS n FROM watched_targets WHERE is_active=1'),
+                ('ربط تيليجرام','SELECT COUNT(*) AS n FROM user_telegram_links'),
+                ('تنبيهات قيد الإرسال',"SELECT COUNT(*) AS n FROM seeda_notifications WHERE delivery_state='pending'"),
+                ('بلاغات مفتوحة',"SELECT COUNT(*) AS n FROM seeda_used_reports WHERE state='open'"),
+            ]:
+                cur.execute(stmt);stats.append((label,int(cur.fetchone()['n'] or 0)))
+            cur.execute("SELECT COALESCE(store_name,'غير معروف') AS store,COUNT(*) AS n,SUM(CASE WHEN last_status IN ('ok','catalog') THEN 1 ELSE 0 END) AS good,MAX(last_checked_at) AS latest FROM watched_targets WHERE is_active=1 GROUP BY store_name ORDER BY n DESC")
+            stores=cur.fetchall()
+            cur.execute("SELECT store_name,last_status,last_checked_at FROM watched_targets WHERE last_status NOT IN ('ok','catalog') ORDER BY last_checked_at DESC LIMIT 40")
+            failures=cur.fetchall()
+            cur.execute('SELECT * FROM seeda_monitor_health')
+            health=cur.fetchall()
+            cur.execute("SELECT id,listing_id,reporter_id,reason,created_at FROM seeda_used_reports WHERE state='open' ORDER BY created_at DESC LIMIT 50")
+            reports=cur.fetchall()
+            user_q=str(request.query_params.get('user_q') or '').strip()[:80]
+            if user_q:
+                pattern='%'+user_q+'%'
+                cur.execute("SELECT id,name,email,created_at FROM users WHERE LOWER(COALESCE(name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) ORDER BY created_at DESC LIMIT 60",(pattern,pattern))
+            else:
+                cur.execute("SELECT id,name,email,created_at FROM users ORDER BY created_at DESC LIMIT 30")
+            admin_users=cur.fetchall()
+        stat_html=''.join(f'<div class="admin-stat-card"><strong>{n}</strong><span>{e(label)}</span></div>' for label,n in stats)
+        report_rows=[[f'<a href="/used/{int(r["listing_id"])}">إعلان #{int(r["listing_id"])}</a><small>المستخدم #{int(r["reporter_id"])}</small>',
+                      e(r['reason']),e(A.format_time_ago(r['created_at'])),
+                      f'<button class="btn-outline" data-report="{e(r["id"])}">إغلاق البلاغ</button>'] for r in reports]
+        user_rows=[[e(r['id']),e(r.get('name') or 'بدون اسم'),e(r.get('email') or ''),
+                    f'<a class="btn-outline" href="/seller/{int(r["id"])}">عرض الملف</a>'] for r in admin_users]
+        monitor_html=f'''<section class="admin-subsection"><h3>📡 صحة المراقبة</h3>{table(['المهمة','آخر تشغيل','النتيجة'],[[e(r['name']),e(A.format_time_ago(r['checked_at'])),e(r['detail'])] for r in health])}
+        <h3>نتائج آخر فحص لكل متجر</h3>{table(['المتجر','عدد المنتجات','نجاح آخر فحص','آخر محاولة'],[[e(r['store']),e(r['n']),e(r['good']),e(A.format_time_ago(r['latest']))] for r in stores])}
+        <h3>محاولات غير ناجحة حديثة</h3>{table(['المتجر','الحالة','آخر محاولة'],[[e(r['store_name']),e(r['last_status']),e(A.format_time_ago(r['last_checked_at']))] for r in failures])}</section>'''
+        feedback_html='<section class="admin-subsection">'+seeda_ui.admin_feedback(sys.modules[__name__])+'</section>'
+        service_rows=[]
+        for label,key in [('قاعدة البيانات','DATABASE_URL'),('Gemini AI','GEMINI_API_KEY'),('بوت تيليجرام','TARGET_WATCHER_BOT_TOKEN'),('Web Push','SEEDA_VAPID_PUBLIC'),('مفتاح الإدارة','ADMIN_DASHBOARD_KEY')]:
+            service_rows.append([e(label),'<span class="admin-status-ok">مُعدّ</span>' if os.getenv(key,'').strip() else '<span class="admin-status-off">غير مُعدّ</span>'])
+        service_rows.append(['حالة تيليجرام داخل التطبيق',e(A._TG_CONNECTION_STATE)])
+        body=f'''<section class="admin-dashboard">
+            <header class="admin-dashboard-head"><div><span class="eyebrow">مركز التحكم</span><h1>إدارة صيدة 🛠️</h1><p>كل أدوات الإدارة مرتبة حسب المهمة — اختار القسم اللي تبي تديره.</p></div>
+            <form method="post" action="/admin/logout"><button class="btn-outline">تسجيل خروج الإدارة</button></form></header>
+            <nav class="admin-launchpad" aria-label="أقسام لوحة الإدارة">
+                <button type="button" class="admin-launch-card active" data-admin-open="overview"><span>📊</span><b>نظرة عامة</b><small>أرقام الموقع</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="market"><span>🛍️</span><b>سوق المستعمل</b><small>الإعلانات والتوثيق</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="reports"><span>🚩</span><b>البلاغات</b><small>{len(reports)} بلاغ مفتوح</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="users"><span>👥</span><b>المستخدمون</b><small>بحث وملفات الحسابات</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="monitor"><span>📡</span><b>المراقبة والأسعار</b><small>المتاجر والفحوصات</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="feedback"><span>💬</span><b>آراء المستخدمين</b><small>الاقتراحات والملاحظات</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="services"><span>⚙️</span><b>حالة الخدمات</b><small>الاتصالات والإعدادات</small></button>
+            </nav>
+            <section class="admin-tab-panel active" data-admin-panel="overview"><div class="admin-panel-heading"><h2>📊 نظرة عامة</h2><p>ملخص سريع لحالة صيدة.</p></div><div class="admin-stat-grid">{stat_html}</div>
+                <div class="admin-quick-links"><a href="/messages">💬 محادثات السوق</a><a href="/offers">🤝 عروض الأسعار</a><a href="/notifications">🔔 مركز الإشعارات</a><a href="/used">🛍️ سوق المستعمل</a></div></section>
+            <section class="admin-tab-panel" data-admin-panel="market" hidden><div class="admin-panel-heading"><h2>🛍️ إدارة سوق المستعمل</h2><p>راجع الإعلانات وطلبات توثيق البائعين وسجل القرارات.</p></div>{seeda_v5.admin_panel()}</section>
+            <section class="admin-tab-panel" data-admin-panel="reports" hidden><div class="admin-panel-heading"><h2>🚩 البلاغات المفتوحة</h2><p>راجع البلاغ وافتح الإعلان قبل إغلاقه.</p></div>{table(['الإعلان والمبلّغ','سبب البلاغ','التاريخ','الإجراء'],report_rows) if report_rows else '<p class="muted">لا توجد بلاغات مفتوحة.</p>'}</section>
+            <section class="admin-tab-panel" data-admin-panel="users" hidden><div class="admin-panel-heading"><h2>👥 إدارة المستخدمين</h2><p>ابحث عن حساب وافتح ملفه العام لمراجعة إعلاناته.</p></div>
+                <form class="admin-user-search" method="get" action="/admin"><input name="user_q" value="{e(user_q)}" maxlength="80" placeholder="ابحث بالاسم أو البريد الإلكتروني"><button class="btn-primary">بحث</button><a class="btn-outline" href="/admin">مسح</a></form>
+                {table(['رقم الحساب','الاسم','البريد الإلكتروني','الملف العام'],user_rows) if user_rows else '<p class="muted">لا توجد حسابات مطابقة.</p>'}</section>
+            <section class="admin-tab-panel" data-admin-panel="monitor" hidden><div class="admin-panel-heading"><h2>📡 المراقبة والأسعار</h2><p>متابعة عمليات الفحص والمتاجر التي تحتاج مراجعة.</p></div>{monitor_html}</section>
+            <section class="admin-tab-panel" data-admin-panel="feedback" hidden><div class="admin-panel-heading"><h2>💬 آراء المستخدمين</h2><p>اقتراحات وملاحظات العملاء.</p></div>{feedback_html}</section>
+            <section class="admin-tab-panel" data-admin-panel="services" hidden><div class="admin-panel-heading"><h2>⚙️ حالة الخدمات</h2><p>حالة وجود إعدادات التشغيل فقط، من دون عرض أي مفاتيح سرية.</p></div>{table(['الخدمة','الحالة'],service_rows)}<p class="admin-note">تعديل مفاتيح الخدمات يتم من إعدادات Render Environment، وليس من هذه الصفحة.</p></section>
+        </section>'''
+        script='''<script>(()=>{const tabs=[...document.querySelectorAll('[data-admin-open]')],panels=[...document.querySelectorAll('[data-admin-panel]')];function open(name){tabs.forEach(x=>x.classList.toggle('active',x.dataset.adminOpen===name));panels.forEach(p=>{const active=p.dataset.adminPanel===name;p.hidden=!active;p.classList.toggle('active',active)})}tabs.forEach(b=>b.onclick=()=>open(b.dataset.adminOpen));if(new URLSearchParams(location.search).has('user_q'))open('users');document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST'});if(r.ok)location.reload();else b.disabled=false}catch{b.disabled=false}})})();</script>'''
+        result=page(request,'لوحة الإدارة',body,'admin',script)
+        result.headers['Cache-Control']='no-store'
+        return result
 
     @app.post('/admin/reports/{rid}/close')
     def report_close(rid:str,request:Request):
         if not admin_ok(request) or not same_origin(request):return error('طلب غير مسموح',403)
         with database() as (conn,cur):
-            sql(conn,cur,"UPDATE seeda_used_reports SET state='closed' WHERE id=?",(rid,));conn.commit()
+            sql(conn,cur,"UPDATE seeda_used_reports SET state='closed' WHERE id=?",(rid,))
+            if cur.rowcount:
+                seeda_v5.audit(conn,cur,'report_closed',rid)
+            conn.commit()
         return {'ok':True}
 
 
 def used_controls(listing_id, user, owner, row):
-    if not user or owner or row.get('status')!='approved' or row.get('is_sold'):return ''
-    form = f'''<div class="hero-showcase" style="margin-top:15px"><h3>التفاوض والإبلاغ</h3>{'<input id="usedOfferAmount" type="number" min="0.001" step="0.001" placeholder="عرضك BHD"><input id="usedOfferNote" maxlength="300" placeholder="ملاحظة اختيارية"><button type="button" class="btn-primary" id="usedOfferBtn">أرسل عرض سعر</button>' if row.get('negotiable') else ''}<input id="usedReportReason" maxlength="500" placeholder="سبب البلاغ"><button type="button" class="btn-outline" id="usedReportBtn">إبلاغ عن الإعلان</button><a href="/offers">عروضي</a><p id="usedActionResult" role="status"></p></div>'''
-    script = '''<script>async function usedAction(kind,data){let msg=document.getElementById('usedActionResult');try{let r=await fetch('/api/used/LISTING/'+kind,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let d=await r.json();msg.textContent=d.ok?'تم إرسال الطلب.':(d.error||'تعذر الإرسال');}catch(e){msg.textContent='تعذر الاتصال';}}let ob=document.getElementById('usedOfferBtn');if(ob)ob.onclick=()=>usedAction('offer',{amount:document.getElementById('usedOfferAmount').value,note:document.getElementById('usedOfferNote').value});document.getElementById('usedReportBtn').onclick=()=>usedAction('report',{reason:document.getElementById('usedReportReason').value});</script>'''.replace('LISTING',str(int(listing_id)))
+    if not user or owner or row.get('status')!='approved' or row.get('is_sold') or not row.get('negotiable'):
+        return ''
+    form = f'''<section class="used-offer-panel"><div><span class="eyebrow">تفاوض بأمان</span><h3>قدّم عرضك للبائع 🤝</h3><p>العرض يظهر للطرفين داخل المحادثة.</p></div><input id="usedOfferAmount" type="number" min="0.001" step="0.001" placeholder="عرضك بالدينار"><input id="usedOfferNote" maxlength="300" placeholder="ملاحظة اختيارية"><button type="button" class="btn-primary" id="usedOfferBtn">إرسال عرض السعر</button><a href="/offers" class="muted">عرض كل عروضك</a><p id="usedActionResult" role="status"></p></section>'''
+    script = '''<script>async function usedOfferAction(){let msg=document.getElementById('usedActionResult');let amount=document.getElementById('usedOfferAmount').value;try{let r=await fetch('/api/used/LISTING/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount,note:document.getElementById('usedOfferNote').value})});let d=await r.json();if(!r.ok)throw Error(d.error||'تعذر إرسال العرض');msg.textContent='تم إرسال العرض وفتح المحادثة مع البائع.';setTimeout(()=>location.href='/messages/'+d.thread_id,500)}catch(e){msg.textContent=e.message}}document.getElementById('usedOfferBtn').onclick=usedOfferAction;</script>'''.replace('LISTING',str(int(listing_id)))
     return form+script
+
+
+def used_report_control(listing_id, user, owner, row):
+    if not user or owner or row.get('status')!='approved' or row.get('is_sold'):
+        return ''
+    block = f'''<div class="used-report-footnote"><details><summary>الإبلاغ عن البائع أو الإعلان</summary>
+        <p>استخدم البلاغ عند وجود معلومات مضللة أو سلوك مخالف.</p>
+        <textarea id="usedReportReason" maxlength="500" placeholder="اكتب سبب البلاغ باختصار"></textarea>
+        <button type="button" class="btn-outline" id="usedReportBtn">إرسال البلاغ</button>
+        <span id="usedReportResult" role="status"></span></details></div>'''
+    script = '''<script>(()=>{const b=document.getElementById('usedReportBtn');if(!b)return;b.onclick=async()=>{const msg=document.getElementById('usedReportResult'),reason=document.getElementById('usedReportReason').value.trim();if(!reason){msg.textContent='اكتب سبب البلاغ أولاً.';return}b.disabled=true;try{const r=await fetch('/api/used/LISTING/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر إرسال البلاغ');msg.textContent='وصل البلاغ للإدارة، شكراً لتنبيهنا.'}catch(e){msg.textContent=e.message}finally{b.disabled=false}}})();</script>'''.replace('LISTING',str(int(listing_id)))
+    return block+script

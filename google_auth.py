@@ -78,10 +78,6 @@ class DBConn:
     def commit(self):
         self.conn.commit()
 
-    def rollback(self):
-        """Roll back the active transaction for either SQLite or PostgreSQL."""
-        self.conn.rollback()
-
     def close(self):
         self.conn.close()
 
@@ -104,9 +100,8 @@ class DBCursor:
         return self
 
     @property
-    def rowcount(self) -> int:
-        """Expose the affected-row count consistently across DB backends."""
-        return int(self.cur.rowcount)
+    def rowcount(self):
+        return self.cur.rowcount
 
     def fetchone(self):
         row = self.cur.fetchone()

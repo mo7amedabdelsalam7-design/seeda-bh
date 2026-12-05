@@ -1,64 +1,323 @@
-"""V5 additive account, marketplace, push and administration services."""
+# SEEDA V6 marketplace, profile, chat, push and administration services.
 import os, time, json, secrets, hashlib, base64, re, hmac, logging
+from io import BytesIO
+from pathlib import Path
 from urllib.parse import urlsplit
-from fastapi import Request, Form
-from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi import Request, Form, File, UploadFile
+from fastapi.responses import RedirectResponse, JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-LOG=logging.getLogger('seeda.v5')
-SF=None
+
+try:
+    from PIL import Image, ImageOps
+except Exception:
+    Image = None
+    ImageOps = None
+
+LOG = logging.getLogger('seeda.v6')
+SF = None
+UPLOAD_ROOT = None
+UPLOAD_PUBLIC_PREFIX = '/uploads'
+
 
 def schema(conn):
-    c=conn.cursor(); real='DOUBLE PRECISION' if getattr(conn,'kind','')=='pg' else 'REAL'
-    for s in [f'''CREATE TABLE IF NOT EXISTS v5_threads(id TEXT PRIMARY KEY, listing_id INTEGER NOT NULL,buyer_id INTEGER NOT NULL,seller_id INTEGER NOT NULL,created_at {real} NOT NULL, UNIQUE(listing_id,buyer_id))''',
-    f'''CREATE TABLE IF NOT EXISTS v5_messages(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,sender_id INTEGER NOT NULL,body TEXT NOT NULL,created_at {real} NOT NULL)''',
-    f'''CREATE TABLE IF NOT EXISTS v5_reviews(thread_id TEXT PRIMARY KEY,seller_id INTEGER NOT NULL,buyer_id INTEGER NOT NULL,rating INTEGER NOT NULL,body TEXT NOT NULL,created_at {real} NOT NULL)''',
-    f'''CREATE TABLE IF NOT EXISTS v5_verifications(user_id INTEGER PRIMARY KEY,state TEXT NOT NULL,requested_at {real} NOT NULL,updated_at {real} NOT NULL)''',
-    f'''CREATE TABLE IF NOT EXISTS v5_push(id TEXT PRIMARY KEY,user_id INTEGER NOT NULL,subscription TEXT NOT NULL,created_at {real} NOT NULL)''',
-    f'''CREATE TABLE IF NOT EXISTS v5_push_delivery(sub_id TEXT NOT NULL,notice_id TEXT NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL,next_at {real} NOT NULL,PRIMARY KEY(sub_id,notice_id))''',
-    f'''CREATE TABLE IF NOT EXISTS v5_admin_audit(id TEXT PRIMARY KEY,action TEXT NOT NULL,subject TEXT NOT NULL,created_at {real} NOT NULL)''',
-    'CREATE INDEX IF NOT EXISTS v5_msg_thread ON v5_messages(thread_id,created_at)',
-    'CREATE INDEX IF NOT EXISTS v5_msg_sender ON v5_messages(sender_id,created_at)',
-    'CREATE INDEX IF NOT EXISTS v5_thread_seller ON v5_threads(seller_id)',
-    'CREATE INDEX IF NOT EXISTS v5_thread_buyer ON v5_threads(buyer_id)',
-    'CREATE INDEX IF NOT EXISTS v5_reviews_seller ON v5_reviews(seller_id)',
-    'CREATE INDEX IF NOT EXISTS v5_push_user ON v5_push(user_id)']:
-        c.execute(s)
+    c = conn.cursor()
+    real = 'DOUBLE PRECISION' if getattr(conn, 'kind', '') == 'pg' else 'REAL'
+    statements = [
+        f'''CREATE TABLE IF NOT EXISTS v5_threads(
+            id TEXT PRIMARY KEY, listing_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL,
+            seller_id INTEGER NOT NULL, created_at {real} NOT NULL,
+            UNIQUE(listing_id,buyer_id))''',
+        f'''CREATE TABLE IF NOT EXISTS v5_messages(
+            id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, sender_id INTEGER NOT NULL,
+            body TEXT NOT NULL, created_at {real} NOT NULL,
+            message_type TEXT NOT NULL DEFAULT 'text', image_url TEXT, offer_id TEXT,
+            delivered_at {real}, read_at {real})''',
+        f'''CREATE TABLE IF NOT EXISTS v5_reviews(
+            thread_id TEXT PRIMARY KEY, seller_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL, body TEXT NOT NULL, created_at {real} NOT NULL)''',
+        f'''CREATE TABLE IF NOT EXISTS v5_verifications(
+            user_id INTEGER PRIMARY KEY, state TEXT NOT NULL,
+            requested_at {real} NOT NULL, updated_at {real} NOT NULL)''',
+        f'''CREATE TABLE IF NOT EXISTS v5_profiles(
+            user_id INTEGER PRIMARY KEY, avatar_url TEXT, updated_at {real} NOT NULL)''',
+        f'''CREATE TABLE IF NOT EXISTS v5_push(
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, subscription TEXT NOT NULL,
+            created_at {real} NOT NULL)''',
+        f'''CREATE TABLE IF NOT EXISTS v5_push_delivery(
+            sub_id TEXT NOT NULL, notice_id TEXT NOT NULL, state TEXT NOT NULL,
+            attempts INTEGER NOT NULL, next_at {real} NOT NULL,
+            PRIMARY KEY(sub_id,notice_id))''',
+        f'''CREATE TABLE IF NOT EXISTS v5_admin_audit(
+            id TEXT PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL,
+            created_at {real} NOT NULL)''',
+    ]
+    for statement in statements:
+        c.execute(statement)
 
-def e(v):return SF.e(v)
-def execute(db,c,q,p=()):return SF.sql(db,c,q,p)
-def uid(req):return SF.user_id(req)
-def deny(req):return not uid(req) or not SF.same_origin(req)
-def err(msg='طلب غير مسموح',status=403):return SF.error(msg,status)
-def audit(db,c,action,subject):execute(db,c,'INSERT INTO v5_admin_audit VALUES (?,?,?,?)',(secrets.token_hex(16),action,str(subject),time.time()))
-def member(db,c,tid,u):
-    execute(db,c,'SELECT * FROM v5_threads WHERE id=? AND (buyer_id=? OR seller_id=?)',(tid,u,u));return c.fetchone()
+    # Safe additive migration for databases that already have the V5 text-only chat.
+    migrations = {
+        'message_type': "TEXT NOT NULL DEFAULT 'text'",
+        'image_url': 'TEXT',
+        'offer_id': 'TEXT',
+        'delivered_at': real,
+        'read_at': real,
+    }
+    if getattr(conn, 'kind', '') == 'pg':
+        for name, kind in migrations.items():
+            c.execute(f'ALTER TABLE v5_messages ADD COLUMN IF NOT EXISTS {name} {kind}')
+    else:
+        c.execute('PRAGMA table_info(v5_messages)')
+        columns = {row['name'] for row in c.fetchall()}
+        for name, kind in migrations.items():
+            if name not in columns:
+                c.execute(f'ALTER TABLE v5_messages ADD COLUMN {name} {kind}')
 
-def seller_panel(listing_id,user,owner,row):
-    if row.get('status')!='approved':return ''
+    for statement in [
+        'CREATE INDEX IF NOT EXISTS v5_msg_thread ON v5_messages(thread_id,created_at)',
+        'CREATE INDEX IF NOT EXISTS v5_msg_sender ON v5_messages(sender_id,created_at)',
+        'CREATE INDEX IF NOT EXISTS v5_msg_unread ON v5_messages(thread_id,read_at,sender_id)',
+        'CREATE INDEX IF NOT EXISTS v5_thread_seller ON v5_threads(seller_id)',
+        'CREATE INDEX IF NOT EXISTS v5_thread_buyer ON v5_threads(buyer_id)',
+        'CREATE INDEX IF NOT EXISTS v5_reviews_seller ON v5_reviews(seller_id)',
+        'CREATE INDEX IF NOT EXISTS v5_push_user ON v5_push(user_id)',
+    ]:
+        c.execute(statement)
+
+
+def e(value):
+    return SF.e(value)
+
+
+def execute(db, cursor, query, params=()):
+    return SF.sql(db, cursor, query, params)
+
+
+def uid(request):
+    return SF.user_id(request)
+
+
+def deny(request):
+    return not uid(request) or not SF.same_origin(request)
+
+
+def err(message='طلب غير مسموح', status=403):
+    return SF.error(message, status)
+
+
+def audit(db, cursor, action, subject):
+    execute(db, cursor, 'INSERT INTO v5_admin_audit VALUES (?,?,?,?)',
+            (secrets.token_hex(16), action, str(subject), time.time()))
+
+
+def member(db, cursor, thread_id, user_id):
+    execute(db, cursor,
+            'SELECT * FROM v5_threads WHERE id=? AND (buyer_id=? OR seller_id=?)',
+            (thread_id, user_id, user_id))
+    return cursor.fetchone()
+
+
+def get_or_create_thread(db, cursor, listing_id, buyer_id, seller_id):
+    execute(db, cursor,
+            'INSERT INTO v5_threads(id,listing_id,buyer_id,seller_id,created_at) VALUES (?,?,?,?,?) ON CONFLICT(listing_id,buyer_id) DO NOTHING',
+            (secrets.token_hex(16), int(listing_id), int(buyer_id), int(seller_id), time.time()))
+    execute(db, cursor, 'SELECT id FROM v5_threads WHERE listing_id=? AND buyer_id=?',
+            (int(listing_id), int(buyer_id)))
+    row = cursor.fetchone()
+    if not row:
+        raise RuntimeError('Could not create conversation thread')
+    return str(row['id'])
+
+
+def profile_info(db, cursor, user_id):
+    execute(db, cursor, '''SELECT u.id,u.name,u.email,u.picture,p.avatar_url
+        FROM users u LEFT JOIN v5_profiles p ON p.user_id=u.id WHERE u.id=?''',
+        (int(user_id),))
+    return cursor.fetchone() or {}
+
+
+def _safe_avatar(value):
+    raw = str(value or '').strip()
+    if raw.startswith(('/static/uploads/avatars/', '/uploads/avatars/')):
+        return raw
+    return SF.safe_url(raw)
+
+
+def _profile_avatar(info):
+    custom = _safe_avatar(info.get('avatar_url'))
+    if custom and custom.startswith('/uploads/avatars/'):
+        try:
+            if not (UPLOAD_ROOT / 'avatars' / Path(custom).name).is_file():
+                custom = ''
+        except Exception:
+            custom = ''
+    if custom and custom.startswith('/static/uploads/avatars/'):
+        try:
+            if not (Path(SF.A.STATIC_DIR) / 'uploads' / 'avatars' / Path(custom).name).is_file():
+                custom = ''
+        except Exception:
+            custom = ''
+    return custom or _safe_avatar(info.get('picture'))
+
+
+def avatar_url(user_id, fallback=''):
     try:
-        with SF.database() as (db,c):
-            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?',(row['user_id'],));v=c.fetchone()
-            execute(db,c,'SELECT AVG(rating) AS avg, COUNT(*) AS n FROM v5_reviews WHERE seller_id=?',(row['user_id'],));r=c.fetchone()
-        label='طلب توثيق راجعته الإدارة' if v and v['state']=='approved' else 'بائع غير موثّق'
-        stars=f'{float(r["avg"]):.1f}/5 ({r["n"]} تقييم)' if r and r['n'] else 'لا توجد تقييمات بعد'
-    except Exception: label='حالة التوثيق غير متاحة';stars=''
-    button=f'<form method="post" action="/messages/start/{int(listing_id)}"><button class="btn-primary">💬 كلّم البائع داخل صيدة</button></form>' if user and not owner and not row.get('is_sold') else ''
-    return f'<section class="hero-showcase"><h3>عن البائع</h3><p>{e(label)} · {e(stars)}</p><a href="/seller/{int(row["user_id"])}">تقييمات البائع</a><p>التوثيق الإداري لا يضمن جودة المنتج أو هوية البائع.</p>{button}</section>'
+        with SF.database() as (db, cursor):
+            row = profile_info(db, cursor, int(user_id))
+        return _profile_avatar(row) or _safe_avatar(fallback)
+    except Exception:
+        return _safe_avatar(fallback)
+
+
+def _process_image(data, max_side):
+    if Image is None:
+        raise ValueError('معالجة الصور غير متاحة حالياً؛ تأكد من تثبيت Pillow.')
+    try:
+        source = Image.open(BytesIO(data))
+        if source.width < 1 or source.height < 1 or source.width * source.height > 25000000:
+            raise ValueError('أبعاد الصورة كبيرة أو غير صالحة.')
+        source = ImageOps.exif_transpose(source) if ImageOps else source
+        has_alpha = 'A' in source.getbands()
+        source = source.convert('RGBA' if has_alpha else 'RGB')
+        resampling = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+        source.thumbnail((max_side, max_side), resampling)
+        output = BytesIO()
+        source.save(output, format='WEBP', quality=84, method=6)
+        return output.getvalue()
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError('الملف المرفوع ليس صورة سليمة.')
+
+
+def _save_image(data, folder, max_side):
+    if UPLOAD_ROOT is None:
+        raise ValueError('مساحة رفع الصور غير مهيأة.')
+    if folder not in {'avatars', 'chat'}:
+        raise ValueError('نوع رفع غير مدعوم.')
+    converted = _process_image(data, max_side)
+    directory = (UPLOAD_ROOT / folder).resolve()
+    root = UPLOAD_ROOT.resolve()
+    if root not in directory.parents and directory != root:
+        raise ValueError('مسار رفع غير صالح.')
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = secrets.token_hex(18) + '.webp'
+    (directory / filename).write_bytes(converted)
+    if folder == 'avatars':
+        return f'/uploads/avatars/{filename}'
+    return f'/api/v5/chat-images/{filename}'
+
+
+def _delete_uploaded(url, folder):
+    raw = str(url or '')
+    if folder == 'avatars':
+        prefixes = ('/uploads/avatars/', '/static/uploads/avatars/')
+    elif folder == 'chat':
+        prefixes = ('/api/v5/chat-images/', '/static/uploads/chat/', '/uploads/chat/')
+    else:
+        return
+    if not raw.startswith(prefixes):
+        return
+    name = Path(raw).name
+    if not name or name in {'.', '..'}:
+        return
+    try:
+        path = (UPLOAD_ROOT / folder / name).resolve()
+        if path.parent == (UPLOAD_ROOT / folder).resolve() and path.is_file():
+            path.unlink()
+    except Exception:
+        pass
+
+
+def _profile_listing_cards(rows):
+    cards = []
+    for row in rows:
+        images = SF.A._parse_images_json(row.get('images_json'))
+        image = str(images[0]) if images else '/favicon.svg'
+        cards.append(f'''<a class="deal-card seller-product-card" href="/used/{int(row['id'])}">
+            <div class="deal-thumb"><img src="{e(image)}" alt="{e(row.get('title'))}" loading="lazy" onerror="this.src='/favicon.svg'"></div>
+            <div class="deal-body"><h3 class="deal-title">{e(row.get('title'))}</h3>
+            <div class="price-now">{float(row.get('price') or 0):.3f} BHD</div>
+            <p class="deal-cat">{e(row.get('area') or '')} · {e(row.get('condition') or '')}</p></div>
+        </a>''')
+    return '<div class="products-grid seller-products-grid">' + ''.join(cards) + '</div>' if cards else '<p class="muted">ما عنده منتجات معروضة للبيع حالياً.</p>'
+
+
+def seller_panel(listing_id, user, owner, row):
+    if row.get('status') != 'approved':
+        return ''
+    try:
+        with SF.database() as (db, cursor):
+            seller = profile_info(db, cursor, row['user_id'])
+            execute(db, cursor, 'SELECT state FROM v5_verifications WHERE user_id=?', (row['user_id'],))
+            verification = cursor.fetchone()
+            execute(db, cursor, 'SELECT AVG(rating) AS avg, COUNT(*) AS n FROM v5_reviews WHERE seller_id=?',
+                    (row['user_id'],))
+            rating = cursor.fetchone()
+        name = seller.get('name') or row.get('seller_name') or 'مستخدم صيدة'
+        avatar = _profile_avatar(seller)
+        label = 'بائع راجعته الإدارة' if verification and verification['state'] == 'approved' else 'بائع غير موثّق'
+        stars = f'{float(rating["avg"]):.1f}/5 ({rating["n"]} تقييم)' if rating and rating['n'] else 'لا توجد تقييمات بعد'
+    except Exception:
+        name, avatar, label, stars = row.get('seller_name') or 'مستخدم صيدة', '', 'حالة التوثيق غير متاحة', ''
+    avatar_html = f'<img class="seller-avatar" src="{e(avatar)}" alt="{e(name)}" onerror="this.style.display=\'none\'">' if avatar else '<span class="seller-avatar seller-avatar-fallback">👤</span>'
+    button = f'<form method="post" action="/messages/start/{int(listing_id)}"><button class="btn-primary">💬 كلّم البائع داخل صيدة</button></form>' if user and not owner and not row.get('is_sold') else ''
+    return f'''<section class="hero-showcase seller-mini-card">
+        <div class="seller-mini-head">{avatar_html}<div><h3>{e(name)}</h3><p>{e(label)} · {e(stars)}</p></div></div>
+        <a class="btn-outline" href="/seller/{int(row["user_id"])}">👤 عرض الملف الشخصي ومنتجات البائع</a>
+        <p class="seller-disclaimer">التوثيق الإداري لا يضمن جودة المنتج أو هوية البائع.</p>{button}
+    </section>'''
+
 
 def admin_panel():
-    with SF.database() as (db,c):
-        for q,key in [('SELECT COUNT(*) AS n FROM v5_threads','threads'),('SELECT COUNT(*) AS n FROM v5_messages','messages'),('SELECT COUNT(*) AS n FROM v5_push','push')]:
-            c.execute(q)
-            if key=='threads': threads=c.fetchone()['n']
-            elif key=='messages': messages=c.fetchone()['n']
-            else: push=c.fetchone()['n']
-        c.execute("SELECT user_id,state,requested_at FROM v5_verifications ORDER BY requested_at DESC LIMIT 100");v=c.fetchall()
-        c.execute('SELECT store,COUNT(*) AS n,MAX(updated_at) AS latest FROM products GROUP BY store ORDER BY n DESC');stores=c.fetchall()
-        c.execute("SELECT id,title,description,price,area,status FROM used_listings WHERE status='pending' ORDER BY created_at DESC LIMIT 50");pending=c.fetchall()
-        c.execute('SELECT action,subject,created_at FROM v5_admin_audit ORDER BY created_at DESC LIMIT 30');logs=c.fetchall()
-    rows=[[e(x['user_id']),e(x['state']),f'<form method="post" action="/admin/v5/verify/{int(x["user_id"])}"><button name="state" value="approved" class="btn-outline">اعتماد</button> <button name="state" value="rejected" class="btn-outline">رفض / إلغاء</button></form>'] for x in v]
-    listing_rows=[[f'<strong>#{int(x["id"])} {e(x["title"])}</strong><p>{e(x["description"])}</p><p>{e(x["price"])} BHD · {e(x["area"])}</p>',f'<form method="post" action="/admin/v5/listing/{int(x["id"])}"><input name="note" maxlength="300" placeholder="سبب القرار"><button name="state" value="approved" class="btn-outline">نشر</button><button name="state" value="rejected" class="btn-outline">رفض</button></form>'] for x in pending]
-    return f'''<section class="hero-showcase"><h2>مركز إدارة V5</h2><p>المحادثات: {threads} · الرسائل: {messages} · أجهزة Push: {push}</p><p>Gemini: {e(os.getenv('SEEDA_AI_MODEL','gemini-3.5-flash-lite'))} · Push: {'مفعّل بالإعدادات' if push_ready() else 'غير مفعّل'}</p><h3>طلبات التوثيق (مراجعة يدوية خارج الموقع قبل الاعتماد)</h3>{SF.table(['رقم الحساب','الحالة','الإجراء'],rows)}<h3>إعلانات المستعمل قيد المراجعة</h3>{SF.table(['الإعلان','القرار'],listing_rows)}<h3>آخر تحديث للكتالوج حسب المتجر</h3>{SF.table(['المتجر','المنتجات','آخر تحديث'],[[e(x['store']),e(x['n']),e(x['latest'])] for x in stores])}<h3>سجل قرارات الإدارة</h3>{SF.table(['الإجراء','المرجع','الوقت'],[[e(x['action']),e(x['subject']),e(SF.A.format_time_ago(x['created_at']))] for x in logs])}<p>النسخ الاحتياطي: شغّل seeda_backup.py من جهاز موثوق؛ لا يتم عرض بيانات العملاء أو مفاتيح الخدمات هنا.</p></section>'''
+    with SF.database() as (db, cursor):
+        queries = [
+            ('SELECT COUNT(*) AS n FROM v5_threads', 'threads'),
+            ('SELECT COUNT(*) AS n FROM v5_messages', 'messages'),
+            ('SELECT COUNT(*) AS n FROM v5_push', 'push'),
+            ("SELECT COUNT(*) AS n FROM used_listings WHERE status='pending'", 'pending'),
+            ("SELECT COUNT(*) AS n FROM v5_verifications WHERE state='pending'", 'verify'),
+        ]
+        counts = {}
+        for query, key in queries:
+            execute(db, cursor, query)
+            counts[key] = int(cursor.fetchone()['n'] or 0)
+        execute(db, cursor, "SELECT user_id,state,requested_at FROM v5_verifications ORDER BY requested_at DESC LIMIT 50")
+        verifications = cursor.fetchall()
+        execute(db, cursor, "SELECT id,title,description,price,area,status FROM used_listings WHERE status='pending' ORDER BY created_at DESC LIMIT 50")
+        pending = cursor.fetchall()
+        execute(db, cursor, "SELECT action,subject,created_at FROM v5_admin_audit ORDER BY created_at DESC LIMIT 30")
+        logs = cursor.fetchall()
+
+    verify_rows = [[e(row['user_id']), e(row['state']),
+        f'''<form method="post" action="/admin/v5/verify/{int(row['user_id'])}" class="admin-inline-actions">
+        <button name="state" value="approved" class="btn-outline">اعتماد</button>
+        <button name="state" value="rejected" class="btn-outline">رفض / إلغاء</button></form>'''] for row in verifications]
+    listing_rows = [[f'''<strong>#{int(row['id'])} {e(row['title'])}</strong>
+        <p>{e(row['description'])}</p><p>{e(row['price'])} BHD · {e(row['area'])}</p>''',
+        f'''<form method="post" action="/admin/v5/listing/{int(row['id'])}" class="admin-inline-actions">
+        <input name="note" maxlength="300" placeholder="سبب القرار">
+        <button name="state" value="approved" class="btn-outline">نشر</button>
+        <button name="state" value="rejected" class="btn-outline">رفض</button></form>'''] for row in pending]
+    audit_rows = [[e(row['action']), e(row['subject']), e(SF.A.format_time_ago(row['created_at']))] for row in logs]
+    return f'''<div class="admin-market-tools">
+        <div class="admin-kpi-grid">
+            <div class="admin-kpi"><strong>{counts['pending']}</strong><span>إعلانات تنتظر المراجعة</span></div>
+            <div class="admin-kpi"><strong>{counts['verify']}</strong><span>طلبات توثيق معلّقة</span></div>
+            <div class="admin-kpi"><strong>{counts['threads']}</strong><span>محادثة</span></div>
+            <div class="admin-kpi"><strong>{counts['messages']}</strong><span>رسالة محفوظة</span></div>
+            <div class="admin-kpi"><strong>{counts['push']}</strong><span>اشتراك إشعارات</span></div>
+        </div>
+        <section class="admin-subsection"><h3>🛍️ مراجعة إعلانات المستعمل</h3>
+            {SF.table(['الإعلان','القرار'], listing_rows)}</section>
+        <section class="admin-subsection"><h3>🛡️ طلبات توثيق البائعين</h3>
+            <p class="admin-note">التوثيق مراجعة يدوية؛ لا تعتمد أي حساب قبل التحقق المناسب خارج الموقع.</p>
+            {SF.table(['رقم الحساب','الحالة','الإجراء'], verify_rows)}</section>
+        <section class="admin-subsection"><h3>🧾 سجل قرارات الإدارة</h3>
+            {SF.table(['الإجراء','المرجع','الوقت'], audit_rows)}</section>
+        <p class="admin-note">لا تعرض لوحة الإدارة محتوى الرسائل الخاصة أو مفاتيح الخدمات. استخدم النسخ الاحتياطي من جهاز موثوق.</p>
+    </div>'''
+
 
 PUSH_HOSTS={'fcm.googleapis.com','android.googleapis.com','updates.push.services.mozilla.com','web.push.apple.com','wns.windows.com','notify.windows.com','push.services.mozilla.com','push.apple.com'}
 def push_endpoint(url):
@@ -117,130 +376,486 @@ PUSH_UI=r'''<script>(()=>{let b=document.getElementById('v5Push'),off=document.g
 # Canvas uses only the site's same-origin logo. Product text is never interpreted as HTML.
 SHARE_JS=r'''<script>window.seedaShareCard=async function(title,price,store,url){let c=document.createElement('canvas');c.width=1080;c.height=1080;let x=c.getContext('2d');let g=x.createLinearGradient(0,0,1080,1080);g.addColorStop(0,'#121a2d');g.addColorStop(1,'#420c20');x.fillStyle=g;x.fillRect(0,0,1080,1080);x.fillStyle='#ef2449';x.fillRect(0,0,1080,18);let img=new Image();img.src='/logo.png';try{await img.decode();let s=Math.min(190/img.width,145/img.height);x.drawImage(img,80,75,img.width*s,img.height*s)}catch{}x.textAlign='right';x.direction='rtl';x.fillStyle='#fff';x.font='bold 60px Arial';x.fillText('خوش صيدة 🇧🇭',1000,145);x.fillStyle='#ff8fa2';x.font='36px Arial';x.fillText(String(store).slice(0,45),1000,235);x.fillStyle='white';x.font='bold 51px Arial';let line='',y=365;for(let word of String(title).slice(0,180).split(/\s+/)){let t=line+' '+word;if(x.measureText(t).width>900&&line){x.fillText(line,1000,y);y+=72;line=word}else line=t}x.fillText(line,1000,y,900);x.fillStyle='#ff4565';x.font='bold 100px Arial';x.fillText(String(price).slice(0,20)+' BHD',1000,810,900);x.fillStyle='#c6cfdf';x.font='29px Arial';x.fillText('السعر آخر قراءة محفوظة • تحقّق قبل الشراء',1000,910,920);x.fillText(location.host,1000,995,920);let blob=await new Promise(r=>c.toBlob(r,'image/png'));if(!blob)return false;let f=new File([blob],'seeda-offer.png',{type:'image/png'});if(navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f],title:'صيدة البحرين',text:String(title)+' '+String(price)+' BHD '+url});return true}catch(e){if(e.name==='AbortError')return true}}let a=document.createElement('a'),u=URL.createObjectURL(blob);a.href=u;a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),3000);return true};</script>'''
 
+# Canvas uses only the site's same-origin logo. Product text is never interpreted as HTML.
+SHARE_JS=r'''<script>window.seedaShareCard=async function(title,price,store,url){let c=document.createElement('canvas');c.width=1080;c.height=1080;let x=c.getContext('2d');let g=x.createLinearGradient(0,0,1080,1080);g.addColorStop(0,'#121a2d');g.addColorStop(1,'#420c20');x.fillStyle=g;x.fillRect(0,0,1080,1080);x.fillStyle='#ef2449';x.fillRect(0,0,1080,18);let img=new Image();img.src='/logo.png';try{await img.decode();let s=Math.min(190/img.width,145/img.height);x.drawImage(img,80,75,img.width*s,img.height*s)}catch{}x.textAlign='right';x.direction='rtl';x.fillStyle='#fff';x.font='bold 60px Arial';x.fillText('خوش صيدة 🇧🇭',1000,145);x.fillStyle='#ff8fa2';x.font='36px Arial';x.fillText(String(store).slice(0,45),1000,235);x.fillStyle='white';x.font='bold 51px Arial';let line='',y=365;for(let word of String(title).slice(0,180).split(/\s+/)){let t=line+' '+word;if(x.measureText(t).width>900&&line){x.fillText(line,1000,y);y+=72;line=word}else line=t}x.fillText(line,1000,y,900);x.fillStyle='#ff4565';x.font='bold 100px Arial';x.fillText(String(price).slice(0,20)+' BHD',1000,810,900);x.fillStyle='#c6cfdf';x.font='29px Arial';x.fillText('السعر آخر قراءة محفوظة • تحقّق قبل الشراء',1000,910,920);x.fillText(location.host,1000,995,920);let blob=await new Promise(r=>c.toBlob(r,'image/png'));if(!blob)return false;let f=new File([blob],'seeda-offer.png',{type:'image/png'});if(navigator.canShare&&navigator.canShare({files:[f]})){try{await navigator.share({files:[f],title:'صيدة البحرين',text:String(title)+' '+String(price)+' BHD '+url});return true}catch(e){if(e.name==='AbortError')return true}}let a=document.createElement('a'),u=URL.createObjectURL(blob);a.href=u;a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),3000);return true};</script>'''
 
-def install(app,sf):
-    global SF;SF=sf
+
+
+
+def install(app, sf):
+    global SF, UPLOAD_ROOT, UPLOAD_PUBLIC_PREFIX
+    SF = sf
+    configured_root = os.getenv('SEEDA_UPLOAD_DIR', '').strip()
+    default_root = Path(sf.A.BASE_DIR) / 'seeda_uploads'
+    UPLOAD_ROOT = Path(configured_root).expanduser().resolve() if configured_root else default_root.resolve()
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    (UPLOAD_ROOT / 'avatars').mkdir(parents=True, exist_ok=True)
+    (UPLOAD_ROOT / 'chat').mkdir(parents=True, exist_ok=True)
+    UPLOAD_PUBLIC_PREFIX = '/uploads'
+    # Only public avatars are mounted. Chat images are served through a membership-checked endpoint.
+    app.mount('/uploads/avatars', StaticFiles(directory=str(UPLOAD_ROOT / 'avatars')), name='seeda_avatars')
+
     @app.get('/me')
-    def me(request:Request):
-        u=uid(request)
-        if not u:return RedirectResponse('/login',303)
-        with sf.database() as (db,c):
-            vals=[]
-            for q in ['SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND is_active=1','SELECT COUNT(*) AS n FROM saved_deals WHERE user_id=?','SELECT COUNT(*) AS n FROM seeda_notifications WHERE user_id=? AND read_at IS NULL','SELECT COUNT(*) AS n FROM used_listings WHERE user_id=?']:
-                execute(db,c,q,(u,));vals.append(c.fetchone()['n'])
-            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?',(u,));v=c.fetchone()
-        links=[('/targets','🎯 استهدافاتي',vals[0]),('/wishlist','⭐ مفضلتي',vals[1]),('/notifications','🔔 تنبيهاتي',vals[2]),('/my-used','📦 إعلاناتي',vals[3]),('/messages','💬 محادثاتي',''),('/offers','🤝 عروضي','')]
-        body='<section class="hero-showcase"><h1>صيدي — هلا والله</h1><div class="products-grid">'+''.join(f'<a class="stat-item" href="{p}"><strong>{e(n)}</strong><span>{e(l)}</span></a>' for p,l,n in links)+f'''</div><h2>توثيق البائع</h2><p>حالة الطلب: {e({'approved':'راجعته الإدارة','pending':'قيد المراجعة','rejected':'مرفوض'}.get(v['state'],'غير معروف') if v else 'لم تطلب بعد')}</p><p>التوثيق مراجعة يدوية من الإدارة، مو تحقق تلقائي من الهوية أو الهاتف.</p><form method="post" action="/api/v5/verify"><button class="btn-outline">اطلب توثيق حساب البيع</button></form><h2>إشعارات الجهاز</h2><button id="v5Push" class="btn-primary">فعّل الإشعارات</button> <button id="v5PushOff" class="btn-outline">وقف الإشعارات</button><p id="v5PushStatus" role="status"></p></section>'''
-        return sf.private_page(request,'صيدي',body,'',PUSH_UI)
-    @app.post('/api/v5/verify')
-    def verify(request:Request):
-        if deny(request):return err()
-        u=uid(request);now=time.time()
-        with sf.database() as (db,c):
-            execute(db,c,"INSERT INTO v5_verifications VALUES (?,'pending',?,?) ON CONFLICT(user_id) DO UPDATE SET state='pending',requested_at=excluded.requested_at,updated_at=excluded.updated_at WHERE v5_verifications.state='rejected' AND v5_verifications.updated_at<?",(u,now,now,now-86400));db.commit()
-        return RedirectResponse('/me',303)
-    @app.get('/seller/{seller_id}')
-    def seller(seller_id:int,request:Request):
-        with sf.database() as (db,c):
-            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?',(seller_id,));v=c.fetchone()
-            execute(db,c,'SELECT rating,body FROM v5_reviews WHERE seller_id=? ORDER BY created_at DESC LIMIT 50',(seller_id,));rows=c.fetchall()
-        return sf.page(request,'تقييم البائع',f'<section class="hero-showcase"><h1>تقييمات البائع</h1><p>{"راجعته الإدارة" if v and v["state"]=="approved" else "غير موثّق"}</p>'+sf.table(['التقييم','التعليق'],[[e(r['rating'])+'/5',e(r['body'])] for r in rows])+'</section>')
-    @app.post('/messages/start/{listing_id}')
-    def start(listing_id:int,request:Request):
-        if deny(request):return err()
-        u=uid(request)
-        with sf.database() as (db,c):
-            execute(db,c,"SELECT user_id FROM used_listings WHERE id=? AND status='approved' AND COALESCE(is_sold,0)=0",(listing_id,));r=c.fetchone()
-            if not r or int(r['user_id'])==u:return err('الإعلان مو متاح',404)
-            execute(db,c,'INSERT INTO v5_threads VALUES (?,?,?,?,?) ON CONFLICT(listing_id,buyer_id) DO NOTHING',(secrets.token_hex(16),listing_id,u,r['user_id'],time.time()));execute(db,c,'SELECT id FROM v5_threads WHERE listing_id=? AND buyer_id=?',(listing_id,u));tid=c.fetchone()['id'];db.commit()
-        return RedirectResponse('/messages/'+tid,303)
-    @app.get('/messages')
-    def messages(request:Request):
-        u=uid(request)
-        if not u:return RedirectResponse('/login',303)
-        with sf.database() as (db,c):
-            execute(db,c,'SELECT t.id,t.listing_id,l.title FROM v5_threads t LEFT JOIN used_listings l ON l.id=t.listing_id WHERE t.buyer_id=? OR t.seller_id=? ORDER BY t.created_at DESC LIMIT 100',(u,u));rows=c.fetchall()
-        return sf.private_page(request,'محادثاتي','<section class="hero-showcase"><h1>محادثاتي</h1>'+''.join(f'<p><a class="btn-outline" href="/messages/{e(r["id"])}">{e(r["title"] or "إعلان محذوف")}</a></p>' for r in rows)+'</section>')
-    @app.get('/messages/{tid}')
-    def thread(tid:str,request:Request):
-        u=uid(request)
-        if not u:return RedirectResponse('/login',303)
-        with sf.database() as (db,c):
-            t=member(db,c,tid,u)
-            if not t:return err('المحادثة مو موجودة',404)
-        review=f'<form method="post" action="/messages/{e(tid)}/review"><label>تقييم تعامل البائع</label><select name="rating">'+''.join(f'<option>{n}</option>' for n in range(5,0,-1))+'</select><input name="body" maxlength="300" placeholder="تعليق اختياري"><button class="btn-outline">احفظ التقييم</button></form>' if u==int(t['buyer_id']) else ''
-        body=f'''<section class="hero-showcase"><h1>محادثة خاصة</h1><a href="/used/{int(t['listing_id'])}">شوف الإعلان</a><p>لا ترسل رموز التحقق أو بيانات الدفع. الرسائل خاصة بطرفي المحادثة وليست مشفرة طرفًا لطرف.</p><div id="v5Log" role="log" style="max-height:440px;overflow:auto"></div><form id="v5Send"><textarea id="v5Text" maxlength="1200" required placeholder="اكتب رسالتك"></textarea><button class="btn-primary">إرسال</button></form><p id="v5Msg" role="status"></p>{review}</section>'''
-        script=r'''<script>(()=>{const path=location.pathname.replace('/messages/','/api/v5/messages/'),log=document.getElementById('v5Log'),form=document.getElementById('v5Send'),text=document.getElementById('v5Text'),msg=document.getElementById('v5Msg');let last='';async function load(){try{let r=await fetch(path,{cache:'no-store'});if(!r.ok)throw Error();let d=await r.json(),k=JSON.stringify(d.items);if(k===last)return;last=k;log.replaceChildren();for(const m of d.items){let p=document.createElement('p');p.className='stat-item';p.style.textAlign=m.mine?'right':'left';p.textContent=(m.mine?'أنت: ':'الطرف الثاني: ')+m.body;log.append(p)}log.scrollTop=log.scrollHeight}catch{msg.textContent='تعذر تحديث المحادثة'}}form.onsubmit=async e=>{e.preventDefault();let b=form.querySelector('button');b.disabled=true;try{let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body:text.value})});let d=await r.json();if(!r.ok)throw Error(d.error||'تعذر الإرسال');text.value='';msg.textContent='تم الإرسال';await load()}catch(e){msg.textContent=e.message}finally{b.disabled=false}};load();setInterval(()=>{if(!document.hidden)load()},7000)})();</script>'''
-        return sf.private_page(request,'محادثة',body,'',script)
-    @app.get('/api/v5/messages/{tid}')
-    def read(tid:str,request:Request):
-        u=uid(request)
-        if not u:return err('سجّل دخولك',401)
-        with sf.database() as (db,c):
-            if not member(db,c,tid,u):return err('المحادثة مو موجودة',404)
-            execute(db,c,'SELECT id,sender_id,body,created_at FROM v5_messages WHERE thread_id=? ORDER BY created_at DESC,id DESC LIMIT 100',(tid,));rows=c.fetchall()
-        return JSONResponse({'items':[{'id':r['id'],'mine':int(r['sender_id'])==u,'body':r['body'],'created_at':r['created_at']} for r in reversed(rows)]},headers={'Cache-Control':'no-store'})
-    @app.post('/api/v5/messages/{tid}')
-    async def send(tid:str,request:Request):
-        if deny(request):return err()
-        raw=bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw)>10000:return err('الرسالة طويلة',413)
-        try:body=json.loads(raw).get('body','').strip()
-        except Exception:return err('رسالة غير صالحة',400)
-        if not 1<=len(body)<=1200:return err('اكتب رسالة من 1 إلى 1200 حرف',400)
-        u=uid(request)
-        def save():
-            with sf.database() as (db,c):
-                t=member(db,c,tid,u)
-                if not t:return err('المحادثة مو موجودة',404)
-                execute(db,c,'SELECT COUNT(*) AS n FROM v5_messages WHERE sender_id=? AND created_at>?',(u,time.time()-60))
-                if c.fetchone()['n']>=12:return err('خفف عدد الرسائل شوي',429)
-                execute(db,c,'INSERT INTO v5_messages VALUES (?,?,?,?,?)',(secrets.token_hex(16),tid,u,body,time.time()));other=t['seller_id'] if u==int(t['buyer_id']) else t['buyer_id'];sf.notice(db,c,other,'message','رسالة يديدة','عندك رسالة في سوق المستعمل','/messages/'+tid);db.commit()
-            return {'ok':True}
-        return await run_in_threadpool(save)
-    @app.post('/messages/{tid}/review')
-    def review(tid:str,request:Request,rating:int=Form(...),body:str=Form('')):
-        if deny(request) or not 1<=rating<=5 or len(body)>300:return err()
-        u=uid(request)
-        with sf.database() as (db,c):
-            t=member(db,c,tid,u)
-            if not t or int(t['buyer_id'])!=u:return err()
-            # Only buyer with an accepted offer, not proof of completed sale.
-            execute(db,c,"SELECT id FROM seeda_used_offers WHERE listing_id=? AND buyer_id=? AND seller_id=? AND state='accepted'",(t['listing_id'],u,t['seller_id']))
-            if not c.fetchone():return err('التقييم متاح بعد قبول عرضك',400)
-            execute(db,c,'INSERT INTO v5_reviews VALUES (?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET rating=excluded.rating,body=excluded.body,created_at=excluded.created_at',(tid,t['seller_id'],u,rating,body,time.time()));db.commit()
-        return RedirectResponse('/messages/'+tid,303)
-    @app.get('/api/v5/push/key')
-    def key(request:Request):
-        if not uid(request):return err('سجّل دخولك',401)
-        return {'key':os.getenv('SEEDA_VAPID_PUBLIC','') if push_ready() else ''}
-    @app.post('/api/v5/push/subscribe')
-    async def subscribe(request:Request):
-        if deny(request) or not push_ready():return err()
-        raw=bytearray()
-        async for chunk in request.stream():
-            raw.extend(chunk)
-            if len(raw)>8000:return err('طلب طويل',413)
+    def me(request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return RedirectResponse('/login', 303)
+        with sf.database() as (db, cursor):
+            vals = []
+            for query in [
+                'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND is_active=1',
+                'SELECT COUNT(*) AS n FROM saved_deals WHERE user_id=?',
+                'SELECT COUNT(*) AS n FROM seeda_notifications WHERE user_id=? AND read_at IS NULL',
+                'SELECT COUNT(*) AS n FROM used_listings WHERE user_id=?',
+            ]:
+                execute(db, cursor, query, (user_id,))
+                vals.append(int(cursor.fetchone()['n'] or 0))
+            execute(db, cursor, 'SELECT state FROM v5_verifications WHERE user_id=?', (user_id,))
+            verification = cursor.fetchone()
+        links = [
+            ('/targets', '🎯 استهدافاتي', vals[0]),
+            ('/wishlist', '⭐ مفضلتي', vals[1]),
+            ('/notifications', '🔔 تنبيهاتي', vals[2]),
+            ('/my-used', '📦 إعلاناتي', vals[3]),
+            ('/messages', '💬 محادثاتي', ''),
+            ('/offers', '🤝 عروضي', ''),
+            ('/profile', '👤 ملفي الشخصي', ''),
+        ]
+        body = '<section class="profile-dashboard"><div class="profile-dashboard-head"><div><span class="eyebrow">مساحتك في صيدة</span><h1>صيدي — كل شيء بمكانه ✨</h1><p>تابع حسابك ومحادثاتك وعروضك من لوحة واحدة.</p></div><a class="btn-primary" href="/profile">تعديل صورتي وملفي</a></div><div class="products-grid account-shortcuts">' + ''.join(
+            f'<a class="stat-item account-shortcut" href="{p}"><strong>{e(n)}</strong><span>{e(label)}</span></a>' for p, label, n in links
+        ) + '</div><h2>توثيق البائع</h2><p>حالة الطلب: ' + e({'approved': 'راجعته الإدارة', 'pending': 'قيد المراجعة', 'rejected': 'مرفوض'}.get(verification['state'], 'غير معروف') if verification else 'لم تطلب بعد') + '</p><p class="muted">التوثيق مراجعة يدوية من الإدارة، وليس تحققاً تلقائياً من الهوية أو الهاتف.</p><form method="post" action="/api/v5/verify"><button class="btn-outline">اطلب توثيق حساب البيع</button></form><h2>إشعارات الجهاز</h2><button id="v5Push" class="btn-primary">فعّل الإشعارات</button> <button id="v5PushOff" class="btn-outline">وقف الإشعارات</button><p id="v5PushStatus" role="status"></p></section>'
+        return sf.private_page(request, 'صيدي', body, '', PUSH_UI)
+
+    @app.get('/profile', response_class=sf.HTMLResponse)
+    def profile_page(request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return RedirectResponse('/login', 303)
+        with sf.database() as (db, cursor):
+            info = profile_info(db, cursor, user_id)
+            execute(db, cursor, 'SELECT * FROM used_listings WHERE user_id=? ORDER BY created_at DESC LIMIT 60', (user_id,))
+            listings = cursor.fetchall()
+        name = info.get('name') or 'مستخدم صيدة'
+        avatar = avatar_url(user_id, info.get('picture'))
+        avatar_html = f'<img id="profileAvatarPreview" class="profile-avatar-large" src="{e(avatar)}" alt="{e(name)}">' if avatar else '<div id="profileAvatarFallback" class="profile-avatar-large profile-avatar-fallback">👤</div>'
+        body = f'''<section class="profile-page">
+            <div class="profile-hero">
+                {avatar_html}
+                <div><span class="eyebrow">حساب صيدة</span><h1>{e(name)}</h1>
+                <p>{e(info.get('email') or '')}</p><a class="btn-outline" href="/seller/{user_id}">معاينة ملفي العام ↗</a></div>
+            </div>
+            <form id="profileAvatarForm" class="profile-upload" enctype="multipart/form-data">
+                <label for="profileAvatarFile">📷 غيّر صورة حسابك</label>
+                <input id="profileAvatarFile" name="file" type="file" accept="image/jpeg,image/png,image/webp" required>
+                <button class="btn-primary" type="submit">حفظ الصورة</button>
+                <span id="profileAvatarStatus" role="status"></span>
+                <small>JPG أو PNG أو WEBP — حد أقصى 5 ميجابايت. تُحوّل الصورة تلقائياً إلى WEBP.</small>
+            </form>
+            <h2>إعلاناتي ومنتجاتي</h2>
+            {_profile_listing_cards(listings)}
+        </section>'''
+        script = r'''<script>(()=>{const f=document.getElementById('profileAvatarForm'),i=document.getElementById('profileAvatarFile'),s=document.getElementById('profileAvatarStatus'),preview=document.getElementById('profileAvatarPreview');if(!f)return;i.onchange=()=>{const file=i.files&&i.files[0];if(!file)return;if(preview)preview.src=URL.createObjectURL(file)};f.onsubmit=async ev=>{ev.preventDefault();if(!i.files.length)return;s.textContent='جاري رفع الصورة...';const b=f.querySelector('button');b.disabled=true;try{const r=await fetch('/api/v5/profile/avatar',{method:'POST',body:new FormData(f)});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر حفظ الصورة');s.textContent='تم تحديث صورة الحساب';setTimeout(()=>location.reload(),500)}catch(e){s.textContent=e.message}finally{b.disabled=false}}})();</script>'''
+        return sf.private_page(request, 'ملفي الشخصي', body, '', script)
+
+    @app.post('/api/v5/profile/avatar')
+    async def profile_avatar(request: Request, file: UploadFile = File(...)):
+        if deny(request):
+            return err()
+        if (file.content_type or '').lower() not in ('image/jpeg', 'image/png', 'image/webp'):
+            return err('ارفع JPG أو PNG أو WEBP فقط.', 400)
+        data = await file.read(5 * 1024 * 1024 + 1)
+        if len(data) > 5 * 1024 * 1024:
+            return err('حجم الصورة أكبر من 5 ميجابايت.', 413)
         try:
-            p=json.loads(raw);url=p['endpoint'];keys=p['keys']
-            if not isinstance(url,str) or len(url)>2048 or not push_endpoint(url) or not push_key(keys['p256dh'],65) or not push_key(keys['auth'],16):raise ValueError()
-        except Exception:return err('اشتراك غير مدعوم',400)
-        u=uid(request);sid=hashlib.sha256(url.encode()).hexdigest()
-        with sf.database() as (db,c):
-            execute(db,c,'SELECT COUNT(*) AS n FROM v5_push WHERE user_id=? AND id<>?',(u,sid))
-            if c.fetchone()['n']>=5:return err('الحد الأقصى خمسة أجهزة',429)
-            execute(db,c,'INSERT INTO v5_push VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id,subscription=excluded.subscription,created_at=excluded.created_at',(sid,u,json.dumps({'endpoint':url,'keys':{'p256dh':keys['p256dh'],'auth':keys['auth']}}),time.time()));db.commit()
-        return {'ok':True}
+            new_url = await run_in_threadpool(_save_image, data, 'avatars', 512)
+        except ValueError as exc:
+            return err(str(exc), 400)
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            execute(db, cursor, 'SELECT avatar_url FROM v5_profiles WHERE user_id=?', (user_id,))
+            old = cursor.fetchone()
+            execute(db, cursor, '''INSERT INTO v5_profiles(user_id,avatar_url,updated_at) VALUES (?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET avatar_url=excluded.avatar_url,updated_at=excluded.updated_at''',
+                (user_id, new_url, time.time()))
+            db.commit()
+        if old:
+            _delete_uploaded(old.get('avatar_url'), 'avatars')
+        return {'ok': True, 'avatar_url': new_url}
+
+    @app.get('/seller/{seller_id}', response_class=sf.HTMLResponse)
+    def seller(seller_id: int, request: Request):
+        with sf.database() as (db, cursor):
+            info = profile_info(db, cursor, seller_id)
+            if not info:
+                return sf.page(request, 'حساب غير موجود', '<section class="wishlist-empty"><h1>هذا الحساب غير موجود.</h1><a class="btn-primary" href="/used">سوق المستعمل</a></section>', 'used')
+            execute(db, cursor, 'SELECT state FROM v5_verifications WHERE user_id=?', (seller_id,))
+            verification = cursor.fetchone()
+            execute(db, cursor, 'SELECT AVG(rating) AS avg,COUNT(*) AS n FROM v5_reviews WHERE seller_id=?', (seller_id,))
+            rating = cursor.fetchone()
+            execute(db, cursor, "SELECT * FROM used_listings WHERE user_id=? AND status='approved' AND COALESCE(is_sold,0)=0 ORDER BY created_at DESC LIMIT 60", (seller_id,))
+            listings = cursor.fetchall()
+            execute(db, cursor, 'SELECT rating,body,created_at FROM v5_reviews WHERE seller_id=? ORDER BY created_at DESC LIMIT 30', (seller_id,))
+            reviews = cursor.fetchall()
+        name = info.get('name') or 'مستخدم صيدة'
+        avatar = _profile_avatar(info)
+        avatar_html = f'<img class="profile-avatar-large" src="{e(avatar)}" alt="{e(name)}" onerror="this.style.display=\'none\'">' if avatar else '<div class="profile-avatar-large profile-avatar-fallback">👤</div>'
+        verified = bool(verification and verification['state'] == 'approved')
+        avg = f'{float(rating["avg"]):.1f}/5' if rating and rating['n'] else 'لا توجد تقييمات بعد'
+        review_rows = [[f'{int(r["rating"])}/5 ⭐', e(r['body']), e(SF.A.format_time_ago(r['created_at']))] for r in reviews]
+        body = f'''<section class="seller-profile-page">
+            <div class="profile-hero">{avatar_html}<div><span class="eyebrow">ملف البائع</span><h1>{e(name)}</h1>
+            <p>{'🛡️ بائع راجعته الإدارة' if verified else 'بائع غير موثّق'} · ⭐ {e(avg)}</p>
+            <span class="tag-pill">{len(listings)} منتج معروض</span></div></div>
+            <h2>🛍️ المنتجات المعروضة للبيع</h2>{_profile_listing_cards(listings)}
+            <h2>⭐ تقييمات المشترين</h2>{SF.table(['التقييم','التعليق','التاريخ'], review_rows)}
+            <p class="seller-disclaimer">التوثيق الإداري ومراجعات المستخدمين لا يضمنان جودة المنتج أو هوية البائع.</p>
+        </section>'''
+        return sf.page(request, 'ملف البائع', body, 'used')
+
+    @app.post('/api/v5/verify')
+    def verify(request: Request):
+        if deny(request):
+            return err()
+        user_id = uid(request)
+        now = time.time()
+        with sf.database() as (db, cursor):
+            execute(db, cursor, '''INSERT INTO v5_verifications VALUES (?,'pending',?,?)
+                ON CONFLICT(user_id) DO UPDATE SET state='pending',requested_at=excluded.requested_at,updated_at=excluded.updated_at
+                WHERE v5_verifications.state='rejected' AND v5_verifications.updated_at<?''',
+                (user_id, now, now, now - 86400))
+            db.commit()
+        return RedirectResponse('/me', 303)
+
+    @app.post('/messages/start/{listing_id}')
+    def start(listing_id: int, request: Request):
+        if deny(request):
+            return err()
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            execute(db, cursor, "SELECT user_id FROM used_listings WHERE id=? AND status='approved' AND COALESCE(is_sold,0)=0", (listing_id,))
+            listing = cursor.fetchone()
+            if not listing or int(listing['user_id']) == user_id:
+                return err('الإعلان مو متاح لبدء محادثة.', 404)
+            thread_id = get_or_create_thread(db, cursor, listing_id, user_id, listing['user_id'])
+            db.commit()
+        return RedirectResponse('/messages/' + thread_id, 303)
+
+    @app.get('/messages', response_class=sf.HTMLResponse)
+    def messages(request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return RedirectResponse('/login', 303)
+        with sf.database() as (db, cursor):
+            now = time.time()
+            execute(db, cursor, '''UPDATE v5_messages SET delivered_at=?
+                WHERE sender_id<>? AND delivered_at IS NULL
+                AND thread_id IN (SELECT id FROM v5_threads WHERE buyer_id=? OR seller_id=?)''',
+                (now, user_id, user_id, user_id))
+            db.commit()
+            execute(db, cursor, '''SELECT t.id,t.listing_id,t.buyer_id,t.seller_id,l.title,
+                CASE WHEN t.buyer_id=? THEN COALESCE(s.name,'البائع') ELSE COALESCE(b.name,'المشتري') END AS peer_name,
+                CASE WHEN t.buyer_id=? THEN ps.avatar_url ELSE pb.avatar_url END AS peer_custom_avatar,
+                CASE WHEN t.buyer_id=? THEN s.picture ELSE b.picture END AS peer_picture,
+                (SELECT m.body FROM v5_messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_body,
+                (SELECT m.message_type FROM v5_messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_type,
+                (SELECT m.created_at FROM v5_messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS last_at,
+                (SELECT COUNT(*) FROM v5_messages m WHERE m.thread_id=t.id AND m.sender_id<>? AND m.read_at IS NULL) AS unread,
+                t.created_at
+                FROM v5_threads t LEFT JOIN used_listings l ON l.id=t.listing_id
+                LEFT JOIN users b ON b.id=t.buyer_id LEFT JOIN users s ON s.id=t.seller_id
+                LEFT JOIN v5_profiles pb ON pb.user_id=b.id LEFT JOIN v5_profiles ps ON ps.user_id=s.id
+                WHERE t.buyer_id=? OR t.seller_id=?
+                ORDER BY COALESCE((SELECT MAX(m2.created_at) FROM v5_messages m2 WHERE m2.thread_id=t.id),t.created_at) DESC LIMIT 100''',
+                (user_id, user_id, user_id, user_id, user_id, user_id))
+            rows = cursor.fetchall()
+        cards = []
+        for row in rows:
+            avatar = _profile_avatar({'avatar_url': row.get('peer_custom_avatar'), 'picture': row.get('peer_picture')})
+            avatar_html = f'<img src="{e(avatar)}" alt="" class="conversation-avatar">' if avatar else '<span class="conversation-avatar conversation-avatar-fallback">👤</span>'
+            preview = '📷 صورة' if row.get('last_type') == 'image' else '🤝 عرض سعر' if row.get('last_type') == 'offer' else row.get('last_body') or 'ابدأ المحادثة برسالة ترحيب'
+            unread = int(row.get('unread') or 0)
+            cards.append(f'''<a class="conversation-card" href="/messages/{e(row['id'])}">
+                {avatar_html}<div class="conversation-main"><strong>{e(row.get('peer_name') or 'مستخدم صيدة')}</strong>
+                <span>{e(row.get('title') or 'إعلان محذوف')}</span><small>{e(preview)}</small></div>
+                <div class="conversation-side"><small>{e(SF.A.format_time_ago(row.get('last_at') or row.get('created_at')))}</small>
+                {f'<b class="conversation-unread">{unread}</b>' if unread else ''}</div></a>''')
+        body = '<section class="messages-page"><div class="messages-page-head"><div><span class="eyebrow">سوق المستعمل</span><h1>محادثاتي 💬</h1><p>تواصل مع البائعين والمشترين داخل صيدة.</p></div><a class="btn-outline" href="/used">تصفح المنتجات</a></div><div class="conversation-list">' + ''.join(cards) + ('<p class="muted">ما عندك محادثات للحين. افتح إعلان مستعمل واضغط «كلّم البائع».</p>' if not cards else '') + '</div></section>'
+        return sf.private_page(request, 'محادثاتي', body)
+
+    @app.get('/messages/{tid}', response_class=sf.HTMLResponse)
+    def thread(tid: str, request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return RedirectResponse('/login', 303)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row:
+                return err('المحادثة مو موجودة.', 404)
+            peer_id = int(thread_row['seller_id'] if user_id == int(thread_row['buyer_id']) else thread_row['buyer_id'])
+            peer = profile_info(db, cursor, peer_id)
+            execute(db, cursor, 'SELECT title,price,negotiable FROM used_listings WHERE id=?', (thread_row['listing_id'],))
+            listing = cursor.fetchone() or {}
+        peer_name = peer.get('name') or 'مستخدم صيدة'
+        peer_avatar = _profile_avatar(peer)
+        avatar_html = f'<img class="chat-peer-avatar" src="{e(peer_avatar)}" alt="{e(peer_name)}">' if peer_avatar else '<span class="chat-peer-avatar chat-peer-fallback">👤</span>'
+        offer_form = ''
+        if user_id == int(thread_row['buyer_id']) and listing.get('negotiable'):
+            offer_form = '''<form id="v6OfferForm" class="chat-offer-form"><input id="v6OfferAmount" type="number" min="0.001" step="0.001" required placeholder="قيمة العرض بالدينار"><input id="v6OfferNote" maxlength="300" placeholder="ملاحظة للبائع (اختياري)"><button type="submit">🤝 إرسال عرض سعر</button></form>'''
+        review = f'''<form method="post" action="/messages/{e(tid)}/review" class="chat-review-form"><label>قيّم تعامل البائع بعد قبول العرض</label><select name="rating">{''.join(f'<option value="{n}">{n} نجوم</option>' for n in range(5,0,-1))}</select><input name="body" maxlength="300" placeholder="تعليق اختياري"><button class="btn-outline">حفظ التقييم</button></form>''' if user_id == int(thread_row['buyer_id']) else ''
+        body = f'''<section class="wa-chat">
+            <header class="wa-chat-head">{avatar_html}<div class="wa-chat-peer"><strong>{e(peer_name)}</strong><span>بخصوص: {e(listing.get('title') or 'إعلان مستعمل')}</span></div>
+            <a class="wa-listing-link" href="/used/{int(thread_row['listing_id'])}">عرض المنتج ↗</a></header>
+            <div class="wa-chat-safety">🔒 محادثة خاصة بين طرفي الإعلان. لا ترسل رموز تحقق أو بيانات دفع. المحادثة ليست مشفّرة طرفاً لطرف.</div>
+            <div id="v6ChatLog" class="wa-chat-log" role="log" aria-live="polite"></div>
+            <div id="v6ChatStatus" class="wa-chat-status" role="status"></div>
+            {offer_form}
+            <form id="v6ChatForm" class="wa-chat-compose"><input id="v6ChatFile" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+                <button id="v6Attach" type="button" class="wa-attach" title="إرسال صورة" aria-label="إرسال صورة">📎</button>
+                <textarea id="v6ChatText" rows="1" maxlength="1200" placeholder="اكتب رسالتك..." aria-label="رسالتك"></textarea>
+                <button id="v6ChatSend" type="submit">إرسال</button></form>
+            {review}
+        </section>'''
+        script = r'''<script>(()=>{const $=id=>document.getElementById(id),log=$('v6ChatLog'),status=$('v6ChatStatus'),form=$('v6ChatForm'),text=$('v6ChatText'),file=$('v6ChatFile'),attach=$('v6Attach'),send=$('v6ChatSend');if(!log||!form)return;const api=location.pathname.replace('/messages/','/api/v5/messages/');let last='',busy=false;const escTime=v=>{try{return new Date(Number(v)*1000).toLocaleTimeString('ar-BH',{hour:'2-digit',minute:'2-digit'})}catch{return ''}};function addMessage(m){const wrap=document.createElement('article');wrap.className='wa-message '+(m.mine?'wa-mine':'wa-theirs');if(m.message_type==='image'&&m.image_url){const a=document.createElement('a');a.href=m.image_url;a.target='_blank';a.rel='noopener';const img=document.createElement('img');img.src=m.image_url;img.alt='صورة مرسلة في المحادثة';img.loading='lazy';a.append(img);wrap.append(a)}else if(m.message_type==='offer'){const card=document.createElement('div');card.className='wa-offer-card';const h=document.createElement('strong');h.textContent='🤝 عرض سعر';const amount=document.createElement('b');amount.textContent=Number(m.offer_amount||0).toFixed(3)+' BHD';const note=document.createElement('p');note.textContent=m.offer_note||m.body||'عرض سعر جديد';const state=document.createElement('span');const labels={pending:'بانتظار رد البائع',accepted:'تم قبول العرض مبدئياً',rejected:'تم رفض العرض'};state.className='wa-offer-state '+(m.offer_state||'pending');state.textContent=labels[m.offer_state]||'عرض سعر';card.append(h,amount,note,state);if(m.can_respond&&m.offer_state==='pending'){const actions=document.createElement('div');actions.className='wa-offer-actions';for(const [label,value] of [['قبول','accepted'],['رفض','rejected']]){const b=document.createElement('button');b.type='button';b.textContent=label;b.dataset.offer=m.offer_id;b.dataset.state=value;actions.append(b)}card.append(actions)}wrap.append(card)}else{const p=document.createElement('p');p.textContent=m.body||'';wrap.append(p)}const meta=document.createElement('div');meta.className='wa-message-meta';const time=document.createElement('time');time.textContent=escTime(m.created_at);meta.append(time);if(m.mine){const tick=document.createElement('span');tick.className='wa-ticks '+(m.read_at?'read':m.delivered_at?'delivered':'sent');tick.textContent=m.read_at?'✓✓':m.delivered_at?'✓✓':'✓';tick.title=m.read_at?'مقروءة':m.delivered_at?'وصلت للطرف الآخر':'تم الإرسال';meta.append(tick)}wrap.append(meta);log.append(wrap)}async function load(){try{const r=await fetch(api,{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json(),key=JSON.stringify(d.items);if(key===last)return;const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<110;last=key;log.replaceChildren();for(const m of d.items||[])addMessage(m);if(nearBottom)log.scrollTop=log.scrollHeight}catch(e){status.textContent='تعذر تحديث المحادثة حالياً'}}async function sendImage(f){const fd=new FormData();fd.append('file',f);status.textContent='جاري إرسال الصورة...';const r=await fetch(api+'/image',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر إرسال الصورة');status.textContent='تم إرسال الصورة';last='';await load()}attach.onclick=()=>file.click();file.onchange=async()=>{const f=file.files&&file.files[0];if(!f)return;if(f.size>5*1024*1024){status.textContent='حجم الصورة أكبر من 5 ميجابايت';file.value='';return}try{await sendImage(f)}catch(e){status.textContent=e.message}finally{file.value=''}};form.onsubmit=async ev=>{ev.preventDefault();if(busy||!text.value.trim())return;busy=true;send.disabled=true;try{const r=await fetch(api,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body:text.value})});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر الإرسال');text.value='';status.textContent='تم الإرسال';last='';await load()}catch(e){status.textContent=e.message}finally{busy=false;send.disabled=false}};const offer=$('v6OfferForm');if(offer)offer.onsubmit=async ev=>{ev.preventDefault();const b=offer.querySelector('button');b.disabled=true;try{const r=await fetch(api+'/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount:$('v6OfferAmount').value,note:$('v6OfferNote').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر إرسال العرض');$('v6OfferAmount').value='';$('v6OfferNote').value='';status.textContent='تم إرسال عرض السعر داخل المحادثة';last='';await load()}catch(e){status.textContent=e.message}finally{b.disabled=false}};log.addEventListener('click',async ev=>{const b=ev.target.closest('[data-offer]');if(!b)return;b.disabled=true;try{const r=await fetch('/api/offers/'+b.dataset.offer,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:b.dataset.state})});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر تحديث العرض');status.textContent='تم تحديث العرض';last='';await load()}catch(e){status.textContent=e.message}finally{b.disabled=false}});load();setInterval(()=>{if(!document.hidden)load()},4000)})();</script>'''
+        return sf.private_page(request, 'محادثة', body, '', script)
+
+    @app.get('/api/v5/chat-images/{filename}')
+    def chat_image(filename: str, request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return err('سجّل دخولك لعرض الصورة.', 401)
+        if not re.fullmatch(r'[a-f0-9]{36}\.webp', filename):
+            return err('الصورة غير موجودة.', 404)
+        image_url = '/api/v5/chat-images/' + filename
+        with sf.database() as (db, cursor):
+            execute(db, cursor, '''SELECT 1 FROM v5_messages m
+                JOIN v5_threads t ON t.id=m.thread_id
+                WHERE m.image_url=? AND (t.buyer_id=? OR t.seller_id=?) LIMIT 1''',
+                (image_url, user_id, user_id))
+            allowed = cursor.fetchone()
+        path = (UPLOAD_ROOT / 'chat' / filename).resolve()
+        if not allowed or path.parent != (UPLOAD_ROOT / 'chat').resolve() or not path.is_file():
+            return err('الصورة غير موجودة أو لا تملك صلاحية عرضها.', 404)
+        return FileResponse(path, media_type='image/webp',
+                            headers={'Cache-Control': 'private, no-store',
+                                     'X-Content-Type-Options': 'nosniff'})
+
+    @app.get('/api/v5/messages/{tid}')
+    def read_messages(tid: str, request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return err('سجّل دخولك.', 401)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row:
+                return err('المحادثة مو موجودة.', 404)
+            now = time.time()
+            execute(db, cursor, '''UPDATE v5_messages SET delivered_at=COALESCE(delivered_at,?),read_at=?
+                WHERE thread_id=? AND sender_id<>? AND read_at IS NULL''', (now, now, tid, user_id))
+            execute(db, cursor, '''UPDATE seeda_notifications SET read_at=?
+                WHERE user_id=? AND link=? AND read_at IS NULL''', (now, user_id, '/messages/' + tid))
+            db.commit()
+            execute(db, cursor, '''SELECT m.id,m.sender_id,m.body,m.created_at,m.message_type,m.image_url,
+                m.offer_id,m.delivered_at,m.read_at,o.amount AS offer_amount,o.note AS offer_note,
+                o.state AS offer_state,o.seller_id AS offer_seller_id
+                FROM v5_messages m LEFT JOIN seeda_used_offers o ON o.id=m.offer_id
+                WHERE m.thread_id=? ORDER BY m.created_at ASC,m.id ASC LIMIT 150''', (tid,))
+            rows = cursor.fetchall()
+        items = []
+        for row in rows:
+            mine = int(row['sender_id']) == user_id
+            image = str(row.get('image_url') or '')
+            if not re.fullmatch(r'/api/v5/chat-images/[a-f0-9]{36}\.webp', image):
+                image = ''
+            items.append({
+                'id': row['id'], 'mine': mine, 'body': row['body'],
+                'created_at': row['created_at'], 'message_type': row.get('message_type') or 'text',
+                'image_url': image, 'offer_id': row.get('offer_id'),
+                'offer_amount': row.get('offer_amount'), 'offer_note': row.get('offer_note'),
+                'offer_state': row.get('offer_state'), 'delivered_at': row.get('delivered_at'),
+                'read_at': row.get('read_at'),
+                'can_respond': (not mine and int(thread_row['seller_id']) == user_id and bool(row.get('offer_id'))),
+            })
+        return JSONResponse({'items': items}, headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/v5/messages/{tid}')
+    async def send_message(tid: str, request: Request):
+        if deny(request):
+            return err()
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 10000:
+                return err('الرسالة طويلة.', 413)
+        try:
+            body = json.loads(raw).get('body', '').strip()
+        except Exception:
+            return err('رسالة غير صالحة.', 400)
+        if not 1 <= len(body) <= 1200:
+            return err('اكتب رسالة من 1 إلى 1200 حرف.', 400)
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row:
+                return err('المحادثة مو موجودة.', 404)
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM v5_messages WHERE sender_id=? AND created_at>?',
+                    (user_id, time.time() - 60))
+            if int(cursor.fetchone()['n'] or 0) >= 12:
+                return err('خفف عدد الرسائل شوي.', 429)
+            execute(db, cursor, '''INSERT INTO v5_messages
+                (id,thread_id,sender_id,body,created_at,message_type) VALUES (?,?,?,?,?,'text')''',
+                (secrets.token_hex(16), tid, user_id, body, time.time()))
+            other = int(thread_row['seller_id'] if user_id == int(thread_row['buyer_id']) else thread_row['buyer_id'])
+            sf.notice(db, cursor, other, 'message', 'رسالة يديدة', 'عندك رسالة في سوق المستعمل', '/messages/' + tid)
+            db.commit()
+        return {'ok': True}
+
+    @app.post('/api/v5/messages/{tid}/image')
+    async def send_message_image(tid: str, request: Request, file: UploadFile = File(...)):
+        if deny(request):
+            return err()
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row:
+                return err('المحادثة مو موجودة.', 404)
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM v5_messages WHERE sender_id=? AND created_at>?',
+                    (user_id, time.time() - 60))
+            if int(cursor.fetchone()['n'] or 0) >= 12:
+                return err('انتظر قليلاً قبل إرسال صورة أخرى.', 429)
+        if (file.content_type or '').lower() not in ('image/jpeg', 'image/png', 'image/webp'):
+            return err('الصور المسموحة JPG وPNG وWEBP فقط.', 400)
+        data = await file.read(5 * 1024 * 1024 + 1)
+        if len(data) > 5 * 1024 * 1024:
+            return err('حجم الصورة أكبر من 5 ميجابايت.', 413)
+        try:
+            image_url = await run_in_threadpool(_save_image, data, 'chat', 1600)
+        except ValueError as exc:
+            return err(str(exc), 400)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row:
+                _delete_uploaded(image_url, 'chat')
+                return err('المحادثة مو موجودة.', 404)
+            now = time.time()
+            execute(db, cursor, '''INSERT INTO v5_messages
+                (id,thread_id,sender_id,body,created_at,message_type,image_url)
+                VALUES (?,?,?,?,?,'image',?)''',
+                (secrets.token_hex(16), tid, user_id, 'صورة', now, image_url))
+            other = int(thread_row['seller_id'] if user_id == int(thread_row['buyer_id']) else thread_row['buyer_id'])
+            sf.notice(db, cursor, other, 'message', 'صورة جديدة في المحادثة', 'أرسل لك الطرف الآخر صورة.', '/messages/' + tid)
+            db.commit()
+        return {'ok': True, 'image_url': image_url}
+
+    @app.post('/api/v5/messages/{tid}/offer')
+    async def send_offer_message(tid: str, request: Request):
+        if deny(request):
+            return err()
+        try:
+            payload = await request.json()
+            amount = sf.number(payload.get('amount'))
+            note = str(payload.get('note') or '').strip()[:300]
+        except Exception:
+            return err('أدخل قيمة عرض صحيحة.', 400)
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row or int(thread_row['buyer_id']) != user_id:
+                return err('تقديم العرض متاح للمشتري فقط.', 403)
+            execute(db, cursor, "SELECT title,negotiable,status,is_sold,user_id FROM used_listings WHERE id=?",
+                    (thread_row['listing_id'],))
+            listing = cursor.fetchone()
+            if not listing or listing['status'] != 'approved' or int(listing.get('is_sold') or 0) or not listing.get('negotiable'):
+                return err('الإعلان غير متاح للتفاوض.', 400)
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM seeda_used_offers WHERE buyer_id=? AND created_at>?',
+                    (user_id, time.time() - 3600))
+            if int(cursor.fetchone()['n'] or 0) >= 10:
+                return err('بلغت حد العروض خلال الساعة.', 429)
+            offer_id = secrets.token_hex(16)
+            now = time.time()
+            execute(db, cursor, '''INSERT INTO seeda_used_offers
+                (id,listing_id,buyer_id,seller_id,amount,note,created_at)
+                VALUES (?,?,?,?,?,?,?)''',
+                (offer_id, thread_row['listing_id'], user_id, thread_row['seller_id'], amount, note, now))
+            execute(db, cursor, '''INSERT INTO v5_messages
+                (id,thread_id,sender_id,body,created_at,message_type,offer_id)
+                VALUES (?,?,?,?,?,'offer',?)''',
+                (secrets.token_hex(16), tid, user_id, note or 'عرض سعر جديد', now, offer_id))
+            sf.notice(db, cursor, int(thread_row['seller_id']), 'used_offer', 'عرض سعر جديد',
+                      f'{listing["title"]}\n{amount:.3f} BHD', '/messages/' + tid)
+            db.commit()
+        return {'ok': True, 'offer_id': offer_id}
+
+    @app.post('/messages/{tid}/review')
+    def review(tid: str, request: Request, rating: int = Form(...), body: str = Form('')):
+        if deny(request) or not 1 <= rating <= 5 or len(body) > 300:
+            return err()
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            thread_row = member(db, cursor, tid, user_id)
+            if not thread_row or int(thread_row['buyer_id']) != user_id:
+                return err()
+            execute(db, cursor, "SELECT id FROM seeda_used_offers WHERE listing_id=? AND buyer_id=? AND seller_id=? AND state='accepted'",
+                    (thread_row['listing_id'], user_id, thread_row['seller_id']))
+            if not cursor.fetchone():
+                return err('التقييم متاح بعد قبول عرضك.', 400)
+            execute(db, cursor, '''INSERT INTO v5_reviews VALUES (?,?,?,?,?,?)
+                ON CONFLICT(thread_id) DO UPDATE SET rating=excluded.rating,body=excluded.body,created_at=excluded.created_at''',
+                (tid, thread_row['seller_id'], user_id, rating, body, time.time()))
+            db.commit()
+        return RedirectResponse('/messages/' + tid, 303)
+
+    @app.get('/api/v5/push/key')
+    def key(request: Request):
+        if not uid(request):
+            return err('سجّل دخولك.', 401)
+        return {'key': os.getenv('SEEDA_VAPID_PUBLIC', '') if push_ready() else ''}
+
+    @app.post('/api/v5/push/subscribe')
+    async def subscribe(request: Request):
+        if deny(request) or not push_ready():
+            return err()
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 8000:
+                return err('طلب طويل.', 413)
+        try:
+            payload = json.loads(raw)
+            endpoint = payload['endpoint']
+            keys = payload['keys']
+            if not isinstance(endpoint, str) or len(endpoint) > 2048 or not push_endpoint(endpoint) or not push_key(keys['p256dh'], 65) or not push_key(keys['auth'], 16):
+                raise ValueError()
+        except Exception:
+            return err('اشتراك غير مدعوم.', 400)
+        user_id = uid(request)
+        sub_id = hashlib.sha256(endpoint.encode()).hexdigest()
+        with sf.database() as (db, cursor):
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM v5_push WHERE user_id=? AND id<>?', (user_id, sub_id))
+            if int(cursor.fetchone()['n'] or 0) >= 5:
+                return err('الحد الأقصى خمسة أجهزة.', 429)
+            execute(db, cursor, '''INSERT INTO v5_push VALUES (?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id,subscription=excluded.subscription,created_at=excluded.created_at''',
+                (sub_id, user_id, json.dumps({'endpoint': endpoint, 'keys': {'p256dh': keys['p256dh'], 'auth': keys['auth']}}), time.time()))
+            db.commit()
+        return {'ok': True}
+
     @app.post('/api/v5/push/unsubscribe')
-    async def unsubscribe(request:Request):
-        if deny(request):return err()
-        try:p=await request.json();url=p['endpoint'];assert isinstance(url,str) and len(url)<=2048
-        except Exception:return err('طلب غير صالح',400)
-        with sf.database() as (db,c):
-            execute(db,c,'DELETE FROM v5_push WHERE id=? AND user_id=?',(hashlib.sha256(url.encode()).hexdigest(),uid(request)));db.commit()
-        return {'ok':True}
+    async def unsubscribe(request: Request):
+        if deny(request):
+            return err()
+        try:
+            payload = await request.json()
+            endpoint = payload['endpoint']
+            if not isinstance(endpoint, str) or len(endpoint) > 2048:
+                raise ValueError()
+        except Exception:
+            return err('طلب غير صالح.', 400)
+        with sf.database() as (db, cursor):
+            execute(db, cursor, 'DELETE FROM v5_push WHERE id=? AND user_id=?',
+                    (hashlib.sha256(endpoint.encode()).hexdigest(), uid(request)))
+            db.commit()
+        return {'ok': True}
+
 
 def install_admin(app,admin_ok):
     @app.post('/admin/v5/verify/{user_id}')

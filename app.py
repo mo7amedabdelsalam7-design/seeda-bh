@@ -3633,20 +3633,50 @@ def get_user_saved_keys(user_id: Optional[int]) -> list[str]:
 
 def build_header_auth_html(user: Optional[dict]) -> str:
     if not user:
-        return """
+        return '''
         <a href="/login/google" class="btn-primary">دخول بقوقل</a>
         <a href="/login" class="btn-outline">دخول</a>
-        """
+        '''
     safe_name = html.escape(user.get("name") or "هلا فيك")
-    return f"""
-        <a href="/used/new" class="btn-primary">+ بيع مستعمل</a>
+    avatar = ""
+    try:
+        avatar = seeda_v5.avatar_url(int(user.get("id") or 0), user.get("picture") or "")
+    except Exception:
+        avatar = ""
+    avatar_html = (
+        f'<img src="{html.escape(avatar, quote=True)}" alt="" class="nav-user-avatar" />'
+        if avatar else '<span class="nav-user-avatar nav-user-avatar-fallback">👤</span>'
+    )
+    return f'''
+        <a href="/used/new" class="btn-primary">＋ بيع مستعمل</a>
         <a href="/my-used" class="btn-outline">📦 إعلاناتي</a>
+        <a href="/messages" class="btn-outline">💬 محادثاتي</a>
         <a href="/wishlist" class="btn-outline">⭐ المفضلة</a>
-        <a href="/notifications" class="btn-outline">🔔 الإشعارات</a>
-        <a href="/offers" class="btn-outline">عروض المستعمل</a>
-        <a class="btn-outline" href="/me" title="حسابي">👤 صيدي · {safe_name}</a>
+        <a class="nav-user-chip" href="/profile" title="ملفي الشخصي">{avatar_html}<span>{safe_name}</span></a>
         <a href="/logout" class="btn-outline">خروج</a>
-    """
+    '''
+
+
+def build_notification_bell_html(user: Optional[dict]) -> str:
+    if not user:
+        return ""
+    return '''
+    <div class="seeda-notice-wrap" id="seedaNoticeWrap">
+        <button type="button" class="seeda-notice-bell" id="seedaNoticeBell" aria-label="الإشعارات" aria-expanded="false" title="الإشعارات">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+            <span class="seeda-notice-count" id="seedaNoticeCount" hidden></span>
+        </button>
+        <section class="seeda-notice-panel" id="seedaNoticePanel" hidden>
+            <header><div><strong>إشعاراتك ✨</strong><small>كل جديد يوصلك هنا</small></div><a href="/notifications">عرض الكل</a></header>
+            <div class="seeda-notice-list" id="seedaNoticeList"><p class="muted">جاري تحميل الإشعارات...</p></div>
+            <a class="seeda-notice-footer" href="/notifications">فتح مركز الإشعارات ←</a>
+        </section>
+    </div>
+    '''
+
+
+NOTIFICATION_WIDGET_SCRIPT = r'''<script>(()=>{const bell=document.getElementById('seedaNoticeBell'),panel=document.getElementById('seedaNoticePanel'),badge=document.getElementById('seedaNoticeCount'),list=document.getElementById('seedaNoticeList'),wrap=document.getElementById('seedaNoticeWrap');if(!bell||!panel||!list)return;let busy=false;const icons={message:'💬',used_offer:'🤝',listing:'📦',price:'🎯',test:'🧪',system:'✨'};function badgeCount(n){const count=Math.max(0,Number(n)||0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;bell.classList.toggle('has-unread',count>0)}function render(items){list.replaceChildren();if(!items||!items.length){const p=document.createElement('p');p.className='muted notice-empty';p.textContent='ما عندك إشعارات جديدة';list.append(p);return}for(const item of items.slice(0,12)){const row=document.createElement('a');row.className='seeda-notice-item '+(!item.read_at?'unread':'');const icon=document.createElement('span');icon.className='seeda-notice-icon';icon.textContent=icons[item.kind]||'🔔';const copy=document.createElement('span');copy.className='seeda-notice-copy';const title=document.createElement('strong');title.textContent=item.title||'إشعار جديد';const body=document.createElement('small');body.textContent=item.body||'';const time=document.createElement('small');try{time.textContent=new Date(Number(item.created_at)*1000).toLocaleString('ar-BH',{dateStyle:'short',timeStyle:'short'})}catch{time.textContent=''}copy.append(title,body,time);row.append(icon,copy);const link=String(item.link||'');row.href=(link.startsWith('/')&&!link.startsWith('//'))?link:'/notifications';list.append(row)}}async function refresh(markSeen){if(busy)return;busy=true;try{const r=await fetch('/api/notifications',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();render(d.items||[]);badgeCount(d.unread||0);if(markSeen&&Number(d.unread||0)>0){const m=await fetch('/api/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(m.ok){badgeCount(0);list.querySelectorAll('.seeda-notice-item').forEach(row=>row.classList.remove('unread'))}}}catch{list.textContent='تعذر تحميل الإشعارات، جرّب مرة ثانية.'}finally{busy=false}}bell.addEventListener('click',async()=>{const open=panel.hidden;panel.hidden=!open;bell.setAttribute('aria-expanded',String(open));if(open)await refresh(true)});document.addEventListener('click',ev=>{if(!wrap.contains(ev.target)){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});refresh(false);})();</script>'''
+
 
 
 def resolve_local_product_image(sku: Any, store: Any) -> str:
@@ -4317,7 +4347,7 @@ def api_wishlist_list(request: Request):
                 conn,
                 """
                 SELECT s.deal_key, s.title, s.price, s.url, s.target_price, s.created_at,
-                       p.current_price AS live_price, p.store AS live_store
+                       p.current_price AS live_price, p.store AS live_store, p.image_url AS image_url
                 FROM saved_deals s
                 LEFT JOIN products p ON p.sku = s.deal_key
                 WHERE s.user_id = ?
@@ -4330,6 +4360,7 @@ def api_wishlist_list(request: Request):
         for raw_r in cur.fetchall():
             r = _row_to_dict(raw_r)
             r["url"] = apply_affiliate(sf.safe_url(r.get("url")))
+            r["image_url"] = sf.safe_url(r.get("image_url")) or resolve_local_product_image(r.get("deal_key"), r.get("live_store")) or "/favicon.svg"
             r["saved_ago"] = format_time_ago(r.get("created_at"))
             items.append(r)
         from fastapi.encoders import jsonable_encoder
@@ -4611,6 +4642,8 @@ def render_layout(
         return "nav-link active" if active_nav == key else "nav-link"
 
     auth_buttons_html = build_header_auth_html(user)
+    notification_bell_html = build_notification_bell_html(user)
+    notification_script = NOTIFICATION_WIDGET_SCRIPT if user else ''
 
     return f"""<!DOCTYPE html>
 <html lang="ar-BH" dir="rtl" data-theme="dark">
@@ -6078,6 +6111,7 @@ def render_layout(
 
             <div class="nav-actions">
                 <button type="button" class="theme-btn" id="themeToggleBtn" title="بدّل الوضع الليلي والنهاري">☀️</button>
+                {notification_bell_html}
                 {auth_buttons_html}
                 <button type="button" class="btn-outline" id="seedaInstall" hidden>تثبيت صيدة</button>
             </div>
@@ -6095,8 +6129,7 @@ def render_layout(
                 <a href="/categories" class="{nav_cls('categories')}">الأقسام</a>
                 <a href="/coupons" class="{nav_cls('coupons')}">🎟️ كوبونات</a>
                 <a href="/stores" class="{nav_cls('stores')}">المتاجر</a>
-                <a href="/compare" class="{nav_cls('compare')}">مقارنة</a>
-            </nav>
+</nav>
         </div>
     </header>
 
@@ -6491,6 +6524,7 @@ def render_layout(
             document.getElementById('historyModal').classList.remove('open');
         }}
     </script>
+    {notification_script}
     {extra_script}
     {sf.PWA_SCRIPT}
     {sf.seeda_chat.widget(user)}
@@ -7491,33 +7525,6 @@ def page_used_detail(listing_id: int, request: Request):
     wa_btn = f'<a href="https://wa.me/{wa_clean}?text={wa_msg}" target="_blank" rel="noopener" class="btn-primary" style="background:linear-gradient(135deg,#059669,#10B981);">💬 تواصل واتساب</a>' if wa_clean else ""
     tg_btn = f'<a href="https://t.me/{html.escape(tg_clean)}" target="_blank" rel="noopener" class="btn-outline">✈️ تيليجرام</a>' if tg_clean else ""
 
-    matches = _find_matching_new_products(str(row.get("title") or ""), limit=3)
-    if matches:
-        cmp_rows = "".join(
-            f"""
-            <div class="showcase-row">
-                <div>
-                    <div style="font-weight:800; font-size:0.86rem;">{html.escape(str(m.get("name") or "")[:75])}</div>
-                    <div style="font-size:0.75rem; color:var(--text-secondary);">المتجر: {html.escape(str(m.get("store_label") or ""))}</div>
-                </div>
-                <div style="text-align:left;">
-                    <div style="font-weight:900; color:var(--bh-green); font-size:0.95rem;">{m["price_fmt"]} BHD</div>
-                    <a href="{html.escape(m["affiliate_url"])}" target="_blank" rel="noopener" style="font-size:0.76rem; color:var(--bh-cyan); font-weight:800;">سعر الجديد ↗</a>
-                </div>
-            </div>
-            """
-            for m in matches
-        )
-        compare_box_html = f"""
-        <div class="hero-showcase" style="margin-top:18px;">
-            <div style="font-weight:900; font-size:0.98rem;">📊 مقارنة سريعة بسعر الجديد في المتاجر</div>
-            <div style="font-size:0.8rem; color:var(--text-secondary);">سعر المستعمل المعروض: <b>{p_fmt} BHD</b> — قارنه بأسعار الجديد المتوفرة حالياً:</div>
-            {cmp_rows}
-        </div>
-        """
-    else:
-        compare_box_html = ""
-
     sold_banner = '<div style="background:rgba(100,116,139,0.2);border:1px solid #94A3B8;padding:10px 14px;border-radius:12px;margin-bottom:14px;font-weight:800;">⚠️ تم تمييز هذا الغرض كـ "تم البيع"</div>' if int(row.get("is_sold") or 0) == 1 else ""
 
     body = f"""
@@ -7561,11 +7568,11 @@ def page_used_detail(listing_id: int, request: Request):
                 {tg_btn}
             </div>
 
-            {compare_box_html}
             {sf.used_controls(listing_id, user, is_owner, row)}
-            {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
         </div>
     </div>
+    {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
+    {sf.used_report_control(listing_id, user, is_owner, row)}
     """
     return render_layout(str(row.get("title") or "تفاصيل إعلان مستعمل"), "used", body, user=user)
 
@@ -7631,7 +7638,11 @@ def page_wishlist(request: Request):
 
             grid.innerHTML = data.items.map(item => `
                 <article class="wishlist-card">
-                    <div style="display:flex; flex-direction:column; gap:8px;">
+                    <div class="wishlist-product-media">
+                        <img class="wishlist-product-image" src="${escapeHtml(item.image_url || '/favicon.svg')}" alt="${escapeHtml(item.title || 'صورة المنتج')}" loading="lazy" onerror="this.onerror=null;this.src='/favicon.svg'">
+                        <span class="wishlist-star-decoration">✦</span>
+                    </div>
+                    <div class="wishlist-product-content">
                         <div class="wishlist-top-row">
                             <span class="wishlist-badge">⭐ محفوظ في المفضلة</span>
                             <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(item.saved_ago || '')}</span>
@@ -7694,6 +7705,26 @@ def page_categories(request: Request):
     <script>
         let allCategories = [];
 
+        function categoryEmoji(name) {
+            const n = String(name || '').toLowerCase();
+            const rules = [
+                [/كتاب|كتب|قرطاسي|مكتبة|رواية|books?|novel|stationery/, '📚'],
+                [/الكترون|إلكترون|موبايل|هاتف|لابتوب|كمبيوتر|حاسوب|electronics|mobile|phone|laptop|computer/, '📱'],
+                [/عطر|تجميل|مكياج|عناية|بشرة|شعر|beauty|perfume|cosmetic|skincare/, '🧴'],
+                [/ملابس|أزياء|ازياء|أحذية|احذية|شنط|موضة|fashion|clothing|shoes|bags/, '👕'],
+                [/منزل|مطبخ|أثاث|اثاث|ديكور|أدوات منزلية|home|kitchen|furniture|decor/, '🏠'],
+                [/ألعاب|العاب|جيمينج|بلايستيشن|اكس بوكس|games?|gaming|playstation|xbox/, '🎮'],
+                [/رياضة|لياقة|جيم|تمارين|sports?|fitness|gym/, '⚽'],
+                [/أطفال|اطفال|رضع|ألعاب أطفال|kids?|children|baby|toys?/, '🧸'],
+                [/سيارات|سيارة|دراجات|إطارات|cars?|automotive|bikes?/, '🚗'],
+                [/ساعات|ساعة|اكسسوارات|watches?|accessories/, '⌚'],
+                [/طعام|أغذية|اغذية|مشروبات|بقالة|food|grocery|drink|beverage/, '🍔'],
+                [/صحة|طبي|صيدلية|health|medical|pharmacy/, '🩺']
+            ];
+            for (const [pattern, emoji] of rules) if (pattern.test(n)) return emoji;
+            return '🛍️';
+        }
+
         function renderCategories(list) {
             const grid = document.getElementById('allCatsGrid');
             document.getElementById('catsCountBadge').textContent = `${list.length} قسم`;
@@ -7704,7 +7735,7 @@ def page_categories(request: Request):
             grid.innerHTML = list.map(c => `
                 <a href="/deals?category=${encodeURIComponent(c.name)}" class="cat-card">
                     <div style="display:flex; align-items:center; gap:12px; min-width:0;">
-                        <div class="cat-badge-icon">🏷️</div>
+                        <div class="cat-badge-icon">${categoryEmoji(c.name)}</div>
                         <div style="min-width:0;">
                             <div style="font-weight:800; font-size:0.98rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(c.name)}</div>
                             <div style="font-size:0.8rem; color:var(--text-secondary);">${c.count} منتج • خصم لحد ${c.max_discount}%</div>
