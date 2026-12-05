@@ -51,6 +51,9 @@ def schema(conn):
         f'''CREATE TABLE IF NOT EXISTS v5_admin_audit(
             id TEXT PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL,
             created_at {real} NOT NULL)''',
+        f'''CREATE TABLE IF NOT EXISTS v5_game_challenges(
+            id TEXT PRIMARY KEY, price {real} NOT NULL, created_at {real} NOT NULL,
+            consumed_at {real})''',
     ]
     for statement in statements:
         c.execute(statement)
@@ -72,6 +75,17 @@ def schema(conn):
         for name, kind in migrations.items():
             if name not in columns:
                 c.execute(f'ALTER TABLE v5_messages ADD COLUMN {name} {kind}')
+
+    profile_migrations = {'display_name': 'TEXT', 'bio': 'TEXT'}
+    if getattr(conn, 'kind', '') == 'pg':
+        for name, kind in profile_migrations.items():
+            c.execute(f'ALTER TABLE v5_profiles ADD COLUMN IF NOT EXISTS {name} {kind}')
+    else:
+        c.execute('PRAGMA table_info(v5_profiles)')
+        profile_columns = {row['name'] for row in c.fetchall()}
+        for name, kind in profile_migrations.items():
+            if name not in profile_columns:
+                c.execute(f'ALTER TABLE v5_profiles ADD COLUMN {name} {kind}')
 
     for statement in [
         'CREATE INDEX IF NOT EXISTS v5_msg_thread ON v5_messages(thread_id,created_at)',
@@ -130,7 +144,7 @@ def get_or_create_thread(db, cursor, listing_id, buyer_id, seller_id):
 
 
 def profile_info(db, cursor, user_id):
-    execute(db, cursor, '''SELECT u.id,u.name,u.email,u.picture,p.avatar_url
+    execute(db, cursor, '''SELECT u.id,u.name,u.email,u.picture,p.avatar_url,p.display_name,p.bio
         FROM users u LEFT JOIN v5_profiles p ON p.user_id=u.id WHERE u.id=?''',
         (int(user_id),))
     return cursor.fetchone() or {}
@@ -254,7 +268,7 @@ def seller_panel(listing_id, user, owner, row):
             execute(db, cursor, 'SELECT AVG(rating) AS avg, COUNT(*) AS n FROM v5_reviews WHERE seller_id=?',
                     (row['user_id'],))
             rating = cursor.fetchone()
-        name = seller.get('name') or row.get('seller_name') or 'مستخدم صيدة'
+        name = seller.get('display_name') or seller.get('name') or row.get('seller_name') or 'مستخدم صيدة'
         avatar = _profile_avatar(seller)
         label = 'بائع راجعته الإدارة' if verification and verification['state'] == 'approved' else 'بائع غير موثّق'
         stars = f'{float(rating["avg"]):.1f}/5 ({rating["n"]} تقييم)' if rating and rating['n'] else 'لا توجد تقييمات بعد'
@@ -282,17 +296,22 @@ def admin_panel():
         for query, key in queries:
             execute(db, cursor, query)
             counts[key] = int(cursor.fetchone()['n'] or 0)
-        execute(db, cursor, "SELECT user_id,state,requested_at FROM v5_verifications ORDER BY requested_at DESC LIMIT 50")
+        execute(db, cursor, "SELECT v.user_id,v.state,v.requested_at,u.name,u.email FROM v5_verifications v LEFT JOIN users u ON u.id=v.user_id ORDER BY v.requested_at DESC LIMIT 50")
         verifications = cursor.fetchall()
         execute(db, cursor, "SELECT id,title,description,price,area,status FROM used_listings WHERE status='pending' ORDER BY created_at DESC LIMIT 50")
         pending = cursor.fetchall()
         execute(db, cursor, "SELECT action,subject,created_at FROM v5_admin_audit ORDER BY created_at DESC LIMIT 30")
         logs = cursor.fetchall()
 
-    verify_rows = [[e(row['user_id']), e(row['state']),
-        f'''<form method="post" action="/admin/v5/verify/{int(row['user_id'])}" class="admin-inline-actions" data-admin-review-form>
-        <button type="submit" name="state" value="approved" class="btn-outline">اعتماد</button>
-        <button type="submit" name="state" value="rejected" class="btn-outline">رفض / إلغاء</button></form>'''] for row in verifications]
+    verify_rows = [[
+        f"<strong>#{int(row['user_id'])} {e(row.get('name') or 'مستخدم صيدة')}</strong><small>{e(row.get('email') or '')}</small>",
+        e({'pending':'قيد المراجعة','approved':'تم الاعتماد','rejected':'مرفوض'}.get(row['state'],row['state'])),
+        e(SF.A.format_time_ago(row['requested_at'])),
+        (f'''<form method="post" action="/admin/v5/verify/{int(row['user_id'])}" class="admin-inline-actions" data-admin-review-form>
+        <button type="submit" name="state" value="approved" class="btn-primary">اعتماد</button>
+        <button type="submit" name="state" value="rejected" class="btn-outline">رفض الطلب</button></form>'''
+         if row['state']=='pending' else '<span class="admin-status-ok">تمت المراجعة</span>')
+    ] for row in verifications]
     listing_rows = [[f'''<strong>#{int(row['id'])} {e(row['title'])}</strong>
         <p>{e(row['description'])}</p><p>{e(row['price'])} BHD · {e(row['area'])}</p>''',
         f'''<form method="post" action="/admin/v5/listing/{int(row['id'])}" class="admin-inline-actions" data-admin-review-form>
@@ -312,7 +331,7 @@ def admin_panel():
             {SF.table(['الإعلان','القرار'], listing_rows)}</section>
         <section class="admin-subsection"><h3>🛡️ طلبات توثيق البائعين</h3>
             <p class="admin-note">التوثيق مراجعة يدوية؛ لا تعتمد أي حساب قبل التحقق المناسب خارج الموقع.</p>
-            {SF.table(['رقم الحساب','الحالة','الإجراء'], verify_rows)}</section>
+            {SF.table(['الحساب','الحالة','تاريخ الطلب','الإجراء'], verify_rows)}</section>
         <section class="admin-subsection"><h3>🧾 سجل قرارات الإدارة</h3>
             {SF.table(['الإجراء','المرجع','الوقت'], audit_rows)}</section>
         <p class="admin-note">لا تعرض لوحة الإدارة محتوى الرسائل الخاصة أو مفاتيح الخدمات. استخدم النسخ الاحتياطي من جهاز موثوق.</p>
@@ -420,6 +439,7 @@ def install(app, sf):
             ('/messages', '💬 محادثاتي', ''),
             ('/offers', '🤝 عروضي', ''),
             ('/profile', '👤 ملفي الشخصي', ''),
+            ('/play', '🎮 سلي وقتك', '5 ألعاب'),
         ]
         body = '<section class="profile-dashboard"><div class="profile-dashboard-head"><div><span class="eyebrow">مساحتك في صيدة</span><h1>صيدي — كل شيء بمكانه ✨</h1><p>تابع حسابك ومحادثاتك وعروضك من لوحة واحدة.</p></div><a class="btn-primary" href="/profile">تعديل صورتي وملفي</a></div><div class="products-grid account-shortcuts">' + ''.join(
             f'<a class="stat-item account-shortcut" href="{p}"><strong>{e(n)}</strong><span>{e(label)}</span></a>' for p, label, n in links
@@ -435,15 +455,41 @@ def install(app, sf):
             info = profile_info(db, cursor, user_id)
             execute(db, cursor, 'SELECT * FROM used_listings WHERE user_id=? ORDER BY created_at DESC LIMIT 60', (user_id,))
             listings = cursor.fetchall()
-        name = info.get('name') or 'مستخدم صيدة'
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM saved_deals WHERE user_id=?', (user_id,))
+            favorites_count = int(cursor.fetchone()['n'] or 0)
+            execute(db, cursor, 'SELECT COUNT(*) AS n FROM watched_targets WHERE user_id=? AND is_active=1', (user_id,))
+            targets_count = int(cursor.fetchone()['n'] or 0)
+        name = info.get('display_name') or info.get('name') or 'مستخدم صيدة'
         avatar = avatar_url(user_id, info.get('picture'))
         avatar_html = f'<img id="profileAvatarPreview" class="profile-avatar-large" src="{e(avatar)}" alt="{e(name)}">' if avatar else '<div id="profileAvatarFallback" class="profile-avatar-large profile-avatar-fallback">👤</div>'
+        bio = str(info.get('bio') or '')
         body = f'''<section class="profile-page">
             <div class="profile-hero">
                 {avatar_html}
                 <div><span class="eyebrow">حساب صيدة</span><h1>{e(name)}</h1>
                 <p>{e(info.get('email') or '')}</p><a class="btn-outline" href="/seller/{user_id}">معاينة ملفي العام ↗</a></div>
             </div>
+            <div class="profile-action-grid">
+                <a href="/me"><strong>لوحة حسابي</strong><small>كل حسابك في مكان واحد</small></a>
+                <a href="/wishlist"><strong>المفضلة · {favorites_count}</strong><small>منتجات حفظتها</small></a>
+                <a href="/targets"><strong>استهدافاتي · {targets_count}</strong><small>راقب الأسعار</small></a>
+                <a href="/notifications"><strong>الإشعارات</strong><small>آخر التنبيهات والتحديثات</small></a>
+                <a href="/messages"><strong>محادثاتي</strong><small>تواصل مع البائعين</small></a>
+                <a href="/offers"><strong>عروضي</strong><small>تابع عروض الأسعار</small></a>
+                <a href="/my-used"><strong>إعلاناتي</strong><small>إدارة ما تعرضه للبيع</small></a>
+                <a href="/play"><strong>🎮 سلي وقتك</strong><small>5 ألعاب وتحديات ممتعة</small></a>
+            </div>
+            <section class="profile-settings-card">
+                <div><span class="eyebrow">تخصيص حسابك</span><h2>بيانات ملفك الشخصي</h2><p class="muted">اختار الاسم والوصف اللي يظهران في ملف البائع العام.</p></div>
+                <form id="profileDetailsForm" class="profile-details-form">
+                    <label for="profileDisplayName">الاسم الظاهر</label>
+                    <input id="profileDisplayName" name="display_name" maxlength="40" minlength="2" value="{e(info.get('display_name') or '')}" placeholder="اكتب الاسم اللي تحب يظهر للناس">
+                    <label for="profileBio">نبذة قصيرة</label>
+                    <textarea id="profileBio" name="bio" maxlength="280" rows="3" placeholder="عرف الناس بنفسك أو بنشاطك...">{e(bio)}</textarea>
+                    <button class="btn-primary" type="submit">حفظ بيانات الملف</button>
+                    <span id="profileDetailsStatus" role="status" class="profile-form-status"></span>
+                </form>
+            </section>
             <form id="profileAvatarForm" class="profile-upload" enctype="multipart/form-data">
                 <label for="profileAvatarFile">📷 غيّر صورة حسابك</label>
                 <input id="profileAvatarFile" name="file" type="file" accept="image/jpeg,image/png,image/webp" required>
@@ -454,8 +500,38 @@ def install(app, sf):
             <h2>إعلاناتي ومنتجاتي</h2>
             {_profile_listing_cards(listings)}
         </section>'''
-        script = r'''<script>(()=>{const f=document.getElementById('profileAvatarForm'),i=document.getElementById('profileAvatarFile'),s=document.getElementById('profileAvatarStatus'),preview=document.getElementById('profileAvatarPreview');if(!f)return;i.onchange=()=>{const file=i.files&&i.files[0];if(!file)return;if(preview)preview.src=URL.createObjectURL(file)};f.onsubmit=async ev=>{ev.preventDefault();if(!i.files.length)return;s.textContent='جاري رفع الصورة...';const b=f.querySelector('button');b.disabled=true;try{const r=await fetch('/api/v5/profile/avatar',{method:'POST',body:new FormData(f)});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر حفظ الصورة');s.textContent='تم تحديث صورة الحساب';setTimeout(()=>location.reload(),500)}catch(e){s.textContent=e.message}finally{b.disabled=false}}})();</script>'''
+        script = r'''<script>(()=>{
+        const f=document.getElementById('profileAvatarForm'),i=document.getElementById('profileAvatarFile'),s=document.getElementById('profileAvatarStatus'),preview=document.getElementById('profileAvatarPreview');
+        if(f){i.onchange=()=>{const file=i.files&&i.files[0];if(!file)return;if(preview)preview.src=URL.createObjectURL(file)};f.onsubmit=async ev=>{ev.preventDefault();if(!i.files.length)return;s.textContent='جاري رفع الصورة...';const b=f.querySelector('button');b.disabled=true;try{const r=await fetch('/api/v5/profile/avatar',{method:'POST',body:new FormData(f),credentials:'same-origin'});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر حفظ الصورة');s.textContent='تم تحديث صورة الحساب';setTimeout(()=>location.reload(),500)}catch(e){s.textContent=e.message}finally{b.disabled=false}}}
+        const details=document.getElementById('profileDetailsForm'),status=document.getElementById('profileDetailsStatus');
+        if(details)details.onsubmit=async ev=>{ev.preventDefault();const b=details.querySelector('button');b.disabled=true;status.textContent='جاري الحفظ...';try{const payload={display_name:document.getElementById('profileDisplayName').value,bio:document.getElementById('profileBio').value};const r=await fetch('/api/v5/profile/update',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'تعذر حفظ البيانات');status.textContent='✓ تم حفظ بيانات ملفك';}catch(e){status.textContent=e.message}finally{b.disabled=false}}
+        })();</script>'''
         return sf.private_page(request, 'ملفي الشخصي', body, '', script)
+
+    @app.post('/api/v5/profile/update')
+    async def profile_update(request: Request):
+        if deny(request):
+            return err()
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+            display_name = str(payload.get('display_name') or '').strip()
+            bio = str(payload.get('bio') or '').strip()
+            if display_name and not 2 <= len(display_name) <= 40:
+                return err('الاسم الظاهر يجب أن يكون من حرفين إلى 40 حرفاً.', 400)
+            if len(bio) > 280:
+                return err('النبذة لا يمكن أن تتجاوز 280 حرفاً.', 400)
+        except Exception:
+            return err('بيانات الملف غير صالحة.', 400)
+        user_id = uid(request)
+        with sf.database() as (db, cursor):
+            execute(db, cursor, '''INSERT INTO v5_profiles(user_id,display_name,bio,updated_at)
+                VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+                display_name=excluded.display_name,bio=excluded.bio,updated_at=excluded.updated_at''',
+                (user_id, display_name or None, bio, time.time()))
+            db.commit()
+        return {'ok': True, 'display_name': display_name, 'bio': bio}
 
     @app.post('/api/v5/profile/avatar')
     async def profile_avatar(request: Request, file: UploadFile = File(...)):
@@ -496,7 +572,7 @@ def install(app, sf):
             listings = cursor.fetchall()
             execute(db, cursor, 'SELECT rating,body,created_at FROM v5_reviews WHERE seller_id=? ORDER BY created_at DESC LIMIT 30', (seller_id,))
             reviews = cursor.fetchall()
-        name = info.get('name') or 'مستخدم صيدة'
+        name = info.get('display_name') or info.get('name') or 'مستخدم صيدة'
         avatar = _profile_avatar(info)
         avatar_html = f'<img class="profile-avatar-large" src="{e(avatar)}" alt="{e(name)}" onerror="this.style.display=\'none\'">' if avatar else '<div class="profile-avatar-large profile-avatar-fallback">👤</div>'
         verified = bool(verification and verification['state'] == 'approved')
@@ -505,6 +581,7 @@ def install(app, sf):
         body = f'''<section class="seller-profile-page">
             <div class="profile-hero">{avatar_html}<div><span class="eyebrow">ملف البائع</span><h1>{e(name)}</h1>
             <p>{'🛡️ بائع راجعته الإدارة' if verified else 'بائع غير موثّق'} · ⭐ {e(avg)}</p>
+            {f'<p class="seller-bio">{e(info.get("bio") or "")}</p>' if info.get('bio') else ''}
             <span class="tag-pill">{len(listings)} منتج معروض</span></div></div>
             <h2>🛍️ المنتجات المعروضة للبيع</h2>{_profile_listing_cards(listings)}
             <h2>⭐ تقييمات المشترين</h2>{SF.table(['التقييم','التعليق','التاريخ'], review_rows)}
@@ -862,27 +939,47 @@ def install_admin(app,admin_ok):
         return request.headers.get('x-requested-with','').lower() == 'xmlhttprequest' or 'application/json' in request.headers.get('accept','').lower()
 
     @app.post('/admin/v5/verify/{user_id}')
-    def verify(user_id:int,request:Request,state:str=Form(...)):
-        if not admin_ok(request) or not SF.same_origin(request) or state not in ('approved','rejected'):
-            return err('طلب غير مسموح',403)
-        with SF.database() as (db,c):
-            suffix = ' FOR UPDATE' if getattr(db,'kind','') == 'pg' else ''
-            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?'+suffix,(user_id,))
+    async def verify(user_id: int, request: Request):
+        if not admin_ok(request) or not SF.same_origin(request):
+            return err('انتهت جلسة الإدارة أو لا تملك صلاحية تنفيذ القرار. سجّل دخول الإدارة مرة أخرى.', 403)
+        try:
+            content_type = request.headers.get('content-type', '').lower()
+            if 'application/json' in content_type:
+                payload = await request.json()
+                state = str(payload.get('state') or '').strip()
+            else:
+                form = await request.form()
+                state = str(form.get('state') or '').strip()
+        except Exception:
+            state = ''
+        if state not in ('approved', 'rejected'):
+            return err('اختار اعتماد أو رفض الطلب.', 400)
+        with SF.database() as (db, c):
+            suffix = ' FOR UPDATE' if getattr(db, 'kind', '') == 'pg' else ''
+            execute(db, c, 'SELECT state FROM v5_verifications WHERE user_id=?' + suffix, (user_id,))
             current = c.fetchone()
             if not current:
-                return err('طلب التوثيق غير موجود',404)
+                return err('طلب التوثيق غير موجود.', 404)
             if current.get('state') == state:
-                return {'ok':True,'state':state,'already_reviewed':True} if wants_json(request) else RedirectResponse('/admin',303)
+                return {'ok': True, 'state': state, 'already_reviewed': True} if wants_json(request) else RedirectResponse('/admin', 303)
             if current.get('state') != 'pending':
-                return err('تمت مراجعة طلب التوثيق مسبقاً',409)
-            execute(db,c,"UPDATE v5_verifications SET state=?,updated_at=? WHERE user_id=? AND state='pending'",(state,time.time(),user_id))
-            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?',(user_id,))
+                return err('تمت مراجعة طلب التوثيق مسبقاً. حدّث لوحة الإدارة.', 409)
+            execute(db, c, "UPDATE v5_verifications SET state=?,updated_at=? WHERE user_id=? AND state='pending'",
+                    (state, time.time(), user_id))
+            if c.rowcount != 1:
+                execute(db, c, 'SELECT state FROM v5_verifications WHERE user_id=?', (user_id,))
+                latest = c.fetchone()
+                if latest and latest.get('state') == state:
+                    db.commit()
+                    return {'ok': True, 'state': state, 'already_reviewed': True} if wants_json(request) else RedirectResponse('/admin', 303)
+                return err('تعذر تحديث حالة التوثيق بسبب تغيير متزامن. حدّث الصفحة وحاول مرة أخرى.', 409)
+            audit(db, c, 'seller_' + state, user_id)
+            db.commit()
+            execute(db, c, 'SELECT state FROM v5_verifications WHERE user_id=?', (user_id,))
             verified = c.fetchone()
             if not verified or verified.get('state') != state:
-                return err('لم يتم تأكيد حفظ القرار؛ حدّث الصفحة وحاول مرة أخرى',409)
-            audit(db,c,'seller_'+state,user_id)
-            db.commit()
-        return {'ok':True,'state':state} if wants_json(request) else RedirectResponse('/admin',303)
+                return err('لم يتم تأكيد حفظ القرار. حدّث الصفحة وحاول مرة أخرى.', 500)
+        return {'ok': True, 'state': state} if wants_json(request) else RedirectResponse('/admin', 303)
 
     @app.post('/admin/v5/listing/{listing_id}')
     def listing(listing_id:int,request:Request,state:str=Form(...),note:str=Form('')):

@@ -40,10 +40,11 @@ html[data-theme="dark"] #seedaChatPanel{background:var(--bg-card);color:var(--te
 
 def footer(logo, channel, escape):
     tg=escape(channel)
+    telegram_link = f'<p><a href="{tg}" target="_blank" rel="noopener noreferrer">✈️ تابع قناة صيدة على تيليجرام</a></p>' if tg else ''
     return f'''<footer class="seeda-footer"><div class="container"><div class="seeda-footer-intro"><div><strong>خوش صيدة تبدأ من هني 🇧🇭</strong><p>دوّر، قارن، وخلّك أول من يدري إذا السعر طاح.</p></div><div class="seeda-footer-tiles"><a class="seeda-footer-tile" href="/feedback">💬 رايك يهمنا</a><a class="seeda-footer-tile" href="/about">🎯 تعرّف على صيدة</a><a class="seeda-footer-tile" href="/targets">🔔 راقب السعر</a></div></div><div class="footer-grid">
-    <div class="footer-col"><a class="brand-link" href="/">{logo}<div class="brand-text"><div class="brand-title"><span>صيدة</span> 🎯</div><div class="brand-sub">لأهل البحرين</div></div></a><p>منصتك لمقارنة أسعار متاجر البحرين ومتابعة تاريخ السعر بالدينار البحريني. نساعدك تختار اللي يناسبك وتعرف إذا العرض صج يسوى.</p><p><a href="{tg}" target="_blank" rel="noopener noreferrer">✈️ تابع قناة صيدة على تيليجرام</a></p></div>
+    <div class="footer-col"><a class="brand-link" href="/">{logo}<div class="brand-text"><div class="brand-title"><span>صيدة</span> 🎯</div><div class="brand-sub">لأهل البحرين</div></div></a><p>منصتك لمقارنة أسعار متاجر البحرين ومتابعة تاريخ السعر بالدينار البحريني. نساعدك تختار اللي يناسبك وتعرف إذا العرض صج يسوى.</p>{telegram_link}</div>
     <div class="footer-col"><h4>🏬 أشهر المتاجر</h4><ul><li><a href="/deals?store=noon_bh">نون البحرين</a></li><li><a href="/deals?store=extra_bh">إكسترا البحرين</a></li><li><a href="/deals?store=lulu_bh">لولو هايبرماركت</a></li><li><a href="/deals?store=namshi_bh">نمشي البحرين</a></li><li><a href="/deals?store=microless_bh">ميكروليس</a></li><li><a href="/stores">چوف كل المتاجر ←</a></li></ul></div>
-    <div class="footer-col"><h4>🔗 روابط سريعة</h4><ul><li><a href="/deals?real_only=1">الصيدات الصجية</a></li><li><a href="/deals?drop_24h=1">أكبر هبوط بالأسعار</a></li><li><a href="/coupons">كوبونات الخصم</a></li><li><a href="/used">سوق المستعمل</a></li><li><a href="/used/new">اعرض غرضك للبيع</a></li><li><a href="/compare">قارن الأسعار</a></li><li><a href="/feedback">رايك يهمنا</a></li><li><a href="/about">عن صيدة</a></li></ul></div>
+    <div class="footer-col"><h4>🔗 روابط سريعة</h4><ul><li><a href="/deals?real_only=1">الصيدات الصجية</a></li><li><a href="/deals?drop_24h=1">أكبر هبوط بالأسعار</a></li><li><a href="/coupons">كوبونات الخصم</a></li><li><a href="/used">سوق المستعمل</a></li><li><a href="/used/new">اعرض غرضك للبيع</a></li><li><a href="/compare">قارن الأسعار</a></li><li><a href="/play">🎮 سلي وقتك</a></li><li><a href="/feedback">رايك يهمنا</a></li><li><a href="/about">عن صيدة</a></li></ul></div>
     <div class="footer-col"><h4>🛡️ إخلاء المسؤولية</h4><p>الأسعار المعروضة هي آخر قراءات مسجلة، وقد تتغير. السعر النهائي والتوفر وشروط الشراء عند المتجر. في المستعمل، عاين الغرض بنفسك ولا تحوّل مبلغ قبل ما تتأكد.</p><p><a href="/disclaimer">اقرأ التفاصيل ←</a></p></div></div>
     <div class="footer-bottom"><div>© 2026 صيدة — مملكة البحرين • BHD</div><nav class="seeda-footer-links" aria-label="معلومات صيدة"><a href="/privacy">سياسة الخصوصية</a><a href="/terms">شروط الاستخدام</a><a href="/disclaimer">إخلاء المسؤولية</a><a href="/feedback">تواصل ويانا</a></nav></div></div></footer>'''
 
@@ -400,5 +401,94 @@ CSS += r"""
 .float-tg{width:152px;height:44px;min-height:44px;left:16px;bottom:16px;padding:0 10px;justify-content:center;gap:7px;font-size:.78rem;white-space:nowrap}
 .float-tg-short{display:none}
 @media(prefers-reduced-motion:reduce){.deal-card:hover .product-image-link img,.cat-card:hover .cat-badge-icon,.nav-action-btn:hover .nav-action-icon{animation:none!important;transform:none!important}}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v62-unified-mobile-desktop">
+/* One text-first action strip across desktop and mobile. */
+#navActionsStrip.nav-actions{
+  display:flex!important;align-items:center;justify-content:flex-start;flex-wrap:nowrap!important;
+  flex:1 1 auto;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;
+  gap:7px;padding:3px 2px;scrollbar-width:none;-webkit-overflow-scrolling:touch;
+  overscroll-behavior-x:contain;scroll-snap-type:x proximity;touch-action:pan-x;cursor:grab;direction:rtl
+}
+#navActionsStrip.nav-actions::-webkit-scrollbar{display:none}
+#navActionsStrip.nav-actions:active{cursor:grabbing}
+#navActionsStrip.nav-actions>*{flex:0 0 auto!important;white-space:nowrap!important;scroll-snap-align:start}
+#navActionsStrip .nav-action-icon,#navActionsStrip .nav-user-avatar{display:none!important}
+#navActionsStrip .nav-action-label{display:inline!important;visibility:visible!important;font-size:.78rem;white-space:nowrap}
+#navActionsStrip .nav-action-btn,#navActionsStrip .theme-btn,#navActionsStrip #seedaInstall{
+  width:auto!important;min-width:max-content!important;height:38px!important;min-height:38px!important;
+  padding:7px 12px!important;border-radius:12px!important;font-size:.78rem!important;
+  display:inline-flex!important;align-items:center;justify-content:center;gap:6px!important
+}
+#navActionsStrip .theme-btn{font-weight:800}
+#navActionsStrip .seeda-notice-wrap{width:auto!important;min-width:max-content!important;flex:0 0 auto!important}
+#navActionsStrip .seeda-notice-bell{
+  width:auto!important;min-width:max-content!important;height:38px!important;min-height:38px!important;
+  padding:7px 12px!important;display:inline-flex!important;align-items:center;justify-content:center;
+  border-radius:12px!important;font-size:.78rem!important;font-weight:800;white-space:nowrap
+}
+#navActionsStrip .seeda-notice-bell svg{display:none!important}
+#navActionsStrip .seeda-notice-count{top:-5px;right:-5px}
+#navActionsStrip .nav-user-chip{
+  width:auto!important;min-width:max-content!important;max-width:210px!important;height:38px!important;
+  padding:7px 12px!important;display:inline-flex!important;align-items:center;justify-content:center;
+  border-radius:12px!important;font-size:.78rem!important;white-space:nowrap!important
+}
+#navActionsStrip .nav-user-chip span:last-child{display:inline!important;max-width:180px!important}
+#navActionsStrip #seedaInstall{font-size:.78rem!important}
+
+/* Keep the same design language and motion on touch devices. */
+@media(hover:none), (pointer:coarse){
+  .deal-card,.store-card,.cat-card,.stat-item,.btn-primary,.btn-outline,.btn-buy,.btn-hist,
+  .nav-link,.nav-action-btn,.theme-btn,.seeda-notice-bell,.seeda-animated-orb{transition:transform .22s var(--seeda-motion),box-shadow .22s,border-color .22s,background .22s}
+  .deal-card:active,.store-card:active,.cat-card:active,.stat-item:active{transform:translateY(-3px) scale(.992);box-shadow:0 12px 26px #0003;border-color:#ff375777}
+  .deal-card:active .product-image-link img{animation:seedaProductFlip .72s cubic-bezier(.2,.7,.25,1);filter:drop-shadow(0 8px 12px rgba(0,0,0,.15))}
+  .used-detail-main-image:active img{transform:scale(1.025) rotateY(4deg)}
+  .cat-card:active .cat-badge-icon,.store-card:active .store-logo-img,.nav-link:active .live-dot{animation:seedaIconPop .55s ease}
+  .nav-action-btn:active::after,.btn-primary:active::after,.btn-buy:active::after{animation:seedaGlowSweep .65s ease}
+  .btn-primary:active,.btn-outline:active,.btn-buy:active,.btn-hist:active,.nav-link:active,
+  .nav-action-btn:active,.theme-btn:active,.seeda-notice-bell:active{transform:translateY(-2px) scale(.98)}
+  .wishlist-match-card:active .wishlist-star-decoration{animation:seedaIconPop .6s ease}
+  .used-detail-thumbnails img:active{transform:translateY(-3px) rotateY(12deg) scale(1.05)}
+  .seeda-animated-orb:active img{transform:scale(1.06)}
+}
+#navActionsStrip .seeda-notice-panel{position:fixed;top:clamp(78px,12vh,150px);right:12px;left:auto;width:min(370px,calc(100vw - 24px));z-index:10010}
+html,body{max-width:100%;overflow-x:clip;touch-action:pan-x pan-y}main.container{min-width:0;overflow-x:clip}
+@media(max-width:640px){
+  #navActionsStrip.nav-actions{width:100%!important;max-width:100%!important;min-width:0!important;gap:5px!important;padding:2px 1px!important}
+  #navActionsStrip .nav-action-btn,#navActionsStrip .theme-btn,#navActionsStrip #seedaInstall,
+  #navActionsStrip .seeda-notice-bell,#navActionsStrip .nav-user-chip{
+    width:auto!important;min-width:max-content!important;max-width:none!important;height:36px!important;min-height:36px!important;
+    padding:6px 10px!important;flex:0 0 auto!important;font-size:.72rem!important;border-radius:10px!important
+  }
+  #navActionsStrip .nav-action-label{font-size:.72rem!important}
+  #navActionsStrip .nav-user-chip span:last-child{max-width:160px!important}
+  #navActionsStrip .seeda-notice-wrap{width:auto!important;min-width:max-content!important;flex:0 0 auto!important}
+  #navActionsStrip #seedaInstall{font-size:.72rem!important}
+  .float-tg{width:auto!important;min-width:112px!important;height:38px!important;padding:0 12px!important}
+  .float-tg-label{display:inline!important}
+  #seedaChatLaunch{width:112px!important;height:38px!important;min-height:38px!important}
+}
+@media(prefers-reduced-motion:reduce){
+  .deal-card:active,.store-card:active,.cat-card:active,.stat-item:active,
+  .btn-primary:active,.btn-outline:active,.nav-action-btn:active{transform:none!important}
+}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v62-profile-enhancements">
+.profile-action-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:18px 0}
+.profile-action-grid a{display:flex;flex-direction:column;gap:5px;padding:13px;border:1px solid var(--border-color);border-radius:15px;background:var(--bg-card);transition:transform .2s,border-color .2s,box-shadow .2s}
+.profile-action-grid a:hover{transform:translateY(-3px);border-color:var(--bh-red-bright);box-shadow:0 10px 22px #0002}
+.profile-action-grid strong{font-size:.83rem}.profile-action-grid small{font-size:.7rem;color:var(--text-secondary)}
+.profile-settings-card{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:18px;padding:18px;margin:18px 0;border:1px solid var(--border-color);border-radius:18px;background:var(--bg-card)}
+.profile-details-form{display:grid;gap:8px}.profile-details-form label{font-size:.8rem;font-weight:900}
+.profile-details-form input,.profile-details-form textarea{width:100%;padding:10px 12px;border:1px solid var(--border-color);border-radius:11px;background:var(--bg-input);color:var(--text-primary);font:inherit}
+.profile-form-status{font-size:.78rem;color:var(--bh-green)}.seller-bio{color:var(--text-secondary);line-height:1.8}
+@media(max-width:640px){.profile-settings-card{grid-template-columns:1fr;padding:13px}.profile-action-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 """

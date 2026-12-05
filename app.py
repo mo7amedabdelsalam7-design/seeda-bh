@@ -3632,30 +3632,36 @@ def get_user_saved_keys(user_id: Optional[int]) -> list[str]:
 
 
 def build_header_auth_html(user: Optional[dict]) -> str:
+    """Text-first account actions; the strip itself is horizontally scrollable."""
     if not user:
         return '''
-        <a href="/login/google" class="btn-primary nav-action-btn" aria-label="دخول بقوقل" title="دخول بقوقل"><span class="nav-action-icon">🔐</span><span class="nav-action-label">دخول بقوقل</span></a>
-        <a href="/login" class="btn-outline nav-action-btn" aria-label="دخول" title="دخول"><span class="nav-action-icon">👤</span><span class="nav-action-label">دخول</span></a>
+        <a href="/login/google" class="btn-primary nav-action-btn" aria-label="تسجيل الدخول بحساب جوجل">تسجيل الدخول بجوجل</a>
+        <a href="/login" class="btn-outline nav-action-btn" aria-label="دخول إلى الحساب">دخول</a>
         '''
-    safe_name = html.escape(user.get("name") or "هلا فيك")
-    avatar = ""
+    display_name = user.get("name") or "حسابي"
+    profile_conn = None
     try:
-        avatar = seeda_v5.avatar_url(int(user.get("id") or 0), user.get("picture") or "")
+        profile_conn = get_db()
+        profile_cur = profile_conn.cursor()
+        profile_cur.execute("SELECT display_name FROM v5_profiles WHERE user_id=?", (int(user.get("id") or 0),))
+        profile_row = profile_cur.fetchone()
+        if profile_row and profile_row.get("display_name"):
+            display_name = profile_row.get("display_name")
     except Exception:
-        avatar = ""
-    avatar_html = (
-        f'<img src="{html.escape(avatar, quote=True)}" alt="" class="nav-user-avatar" />'
-        if avatar else '<span class="nav-user-avatar nav-user-avatar-fallback">👤</span>'
-    )
+        pass
+    finally:
+        if profile_conn is not None:
+            try: profile_conn.close()
+            except Exception: pass
+    safe_name = html.escape(str(display_name))
     return f'''
-        <a href="/used/new" class="btn-primary nav-action-btn" aria-label="بيع مستعمل" title="بيع مستعمل"><span class="nav-action-icon">＋</span><span class="nav-action-label">بيع مستعمل</span></a>
-        <a href="/my-used" class="btn-outline nav-action-btn" aria-label="إعلاناتي" title="إعلاناتي"><span class="nav-action-icon">📦</span><span class="nav-action-label">إعلاناتي</span></a>
-        <a href="/messages" class="btn-outline nav-action-btn" aria-label="محادثاتي" title="محادثاتي"><span class="nav-action-icon">💬</span><span class="nav-action-label">محادثاتي</span></a>
-        <a href="/wishlist" class="btn-outline nav-action-btn" aria-label="المفضلة" title="المفضلة"><span class="nav-action-icon">⭐</span><span class="nav-action-label">المفضلة</span></a>
-        <a class="nav-user-chip" href="/profile" title="ملفي الشخصي" aria-label="ملفي الشخصي">{avatar_html}<span>{safe_name}</span></a>
-        <a href="/logout" class="btn-outline nav-action-btn" aria-label="خروج" title="خروج"><span class="nav-action-icon">↪</span><span class="nav-action-label">خروج</span></a>
+        <a href="/used/new" class="btn-primary nav-action-btn" aria-label="إضافة إعلان مستعمل">إضافة إعلان</a>
+        <a href="/my-used" class="btn-outline nav-action-btn" aria-label="إعلاناتي">إعلاناتي</a>
+        <a href="/messages" class="btn-outline nav-action-btn" aria-label="محادثاتي">محادثاتي</a>
+        <a href="/wishlist" class="btn-outline nav-action-btn" aria-label="المفضلة">المفضلة</a>
+        <a class="nav-user-chip" href="/profile" title="ملفي الشخصي" aria-label="الملف الشخصي">الملف الشخصي · {safe_name}</a>
+        <a href="/logout" class="btn-outline nav-action-btn" aria-label="تسجيل الخروج">خروج</a>
     '''
-
 
 def build_notification_bell_html(user: Optional[dict]) -> str:
     if not user:
@@ -3663,7 +3669,7 @@ def build_notification_bell_html(user: Optional[dict]) -> str:
     return '''
     <div class="seeda-notice-wrap" id="seedaNoticeWrap">
         <button type="button" class="seeda-notice-bell" id="seedaNoticeBell" aria-label="الإشعارات" aria-expanded="false" title="الإشعارات">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+            <span class="nav-action-label">الإشعارات</span>
             <span class="seeda-notice-count" id="seedaNoticeCount" hidden></span>
         </button>
         <section class="seeda-notice-panel" id="seedaNoticePanel" hidden>
@@ -4059,6 +4065,44 @@ def _sql_normalized_search_expression(expression: str) -> str:
     return f"LOWER({expression})"
 
 
+_SEARCH_SYNONYMS = {
+    "ايفون": ("ايفون", "iphone", "ابل", "apple"),
+    "iphone": ("iphone", "ايفون", "ابل", "apple"),
+    "ابل": ("ابل", "apple", "ايفون", "iphone"),
+    "apple": ("apple", "ابل", "ايفون", "iphone"),
+    "برو": ("برو", "pro"), "pro": ("pro", "برو"),
+    "ماكس": ("ماكس", "max"), "max": ("max", "ماكس"),
+    "سامسونج": ("سامسونج", "samsung", "galaxy", "جالاكسي"),
+    "samsung": ("samsung", "سامسونج", "galaxy", "جالاكسي"),
+    "جالاكسي": ("جالاكسي", "galaxy", "samsung", "سامسونج"),
+    "galaxy": ("galaxy", "جالاكسي", "samsung", "سامسونج"),
+}
+
+_PHONE_ACCESSORY_TERMS = (
+    "جراب", "كفر", "حافظة", "غطاء", "واقي", "حمايه", "شاشه", "زجاج",
+    "case", "cover", "protector", "screen", "charger", "شاحن", "كابل",
+    "كابلات", "cable", "adapter", "محول", "باور بنك", "power bank",
+    "سماعه", "سماعات", "headphone", "earbuds", "holder", "stand",
+    "عدسه", "lens", "battery", "بطاريه", "اكسسوار", "اكسسوارات", "accessory",
+)
+
+
+def _search_variants(term: str) -> tuple[str, ...]:
+    variants = _SEARCH_SYNONYMS.get(term, (term,))
+    return tuple(dict.fromkeys(normalize_search_text(v) for v in variants if v))
+
+
+def _is_specific_iphone_model(terms: list[str]) -> bool:
+    has_iphone = any(t in {"ايفون", "iphone", "ابل", "apple"} for t in terms)
+    has_model_number = any(re.fullmatch(r"(?:1[0-9]|[2-9])", t) for t in terms)
+    return has_iphone and has_model_number
+
+
+def _query_requests_accessory(terms: list[str]) -> bool:
+    accessory_terms = {normalize_search_text(term) for term in _PHONE_ACCESSORY_TERMS}
+    return any(normalize_search_text(term) in accessory_terms for term in terms)
+
+
 def _store_where_clause(store: str) -> tuple[str, list[Any]]:
     st_clean = (store or "").strip().lower()
     if not st_clean:
@@ -4183,33 +4227,61 @@ def api_products(
     where: list[str] = [] if include_oos == 1 else ["COALESCE(in_stock, 1) = 1"]
     params: list[Any] = []
 
+    search_order_prefix = ""
+    search_order_params: list[Any] = []
     if q.strip():
         normalized_q = normalize_search_text(q)
         search_terms = [term for term in re.findall(r"[\w]+", normalized_q, flags=re.UNICODE) if term]
+        search_terms = list(dict.fromkeys(search_terms[:8]))
         if search_terms:
-            searchable = _sql_normalized_search_expression(
+            name_expr = _sql_normalized_search_expression("COALESCE(name, '')")
+            all_fields_expr = _sql_normalized_search_expression(
                 "COALESCE(name, '') || ' ' || COALESCE(sku, '') || ' ' || "
                 "COALESCE(category, '') || ' ' || COALESCE(store, '')"
             )
+            specific_iphone = _is_specific_iphone_model(search_terms)
+            target_expr = name_expr if specific_iphone else all_fields_expr
             term_clauses = []
-            for term in search_terms[:8]:
-                escaped = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-                term_clauses.append(f"{searchable} LIKE ? ESCAPE '!'")
-                params.append(f"%{escaped}%")
+            for term in search_terms:
+                variants = _search_variants(term)
+                variant_clauses = []
+                for variant in variants:
+                    escaped = variant.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                    variant_clauses.append(f"{target_expr} LIKE ? ESCAPE '!'")
+                    params.append(f"%{escaped}%")
 
-            # Match Arabic store display names as well as their internal keys.
-            matched_store_keys = []
-            for store_key, meta in STORE_META.items():
-                store_text = normalize_search_text(
-                    f"{meta.get('label', '')} {meta.get('badge', '')} {store_key}"
-                )
-                if any(term in store_text for term in search_terms[:8]):
-                    matched_store_keys.append(store_key)
-            if matched_store_keys:
-                placeholders = ",".join("?" for _ in matched_store_keys)
-                term_clauses.append(f"LOWER(TRIM(COALESCE(store, ''))) IN ({placeholders})")
-                params.extend(matched_store_keys)
-            where.append("(" + " OR ".join(term_clauses) + ")")
+                # Arabic store names are not always present in the product row; allow
+                # their internal store key only as the match for that particular token.
+                if not specific_iphone:
+                    matched_store_keys = []
+                    for store_key, meta in STORE_META.items():
+                        store_text = normalize_search_text(
+                            f"{meta.get('label', '')} {meta.get('badge', '')} {store_key}"
+                        )
+                        if any(variant and variant in store_text for variant in variants):
+                            matched_store_keys.append(store_key)
+                    if matched_store_keys:
+                        placeholders = ",".join("?" for _ in matched_store_keys)
+                        variant_clauses.append(f"LOWER(TRIM(COALESCE(store, ''))) IN ({placeholders})")
+                        params.extend(matched_store_keys)
+                term_clauses.append("(" + " OR ".join(variant_clauses) + ")")
+
+            # Every meaningful search token must match. Specific iPhone model searches
+            # match product titles only, so 'pro'/'max' cannot pull in unrelated departments.
+            where.append("(" + " AND ".join(term_clauses) + ")")
+
+            if specific_iphone and not _query_requests_accessory(search_terms):
+                accessory_checks = []
+                for word in _PHONE_ACCESSORY_TERMS:
+                    accessory_checks.append(f"{name_expr} NOT LIKE ? ESCAPE '!'")
+                    normalized_word = normalize_search_text(word)
+                    escaped = normalized_word.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                    params.append(f"%{escaped}%")
+                where.append("(" + " AND ".join(accessory_checks) + ")")
+
+            escaped_phrase = normalized_q.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            search_order_prefix = f"CASE WHEN {name_expr} LIKE ? ESCAPE '!' THEN 0 ELSE 1 END, "
+            search_order_params.append(f"%{escaped_phrase}%")
     if category.strip():
         where.append("category = ?")
         params.append(category.strip())
@@ -4247,6 +4319,8 @@ def api_products(
         "real": "is_real_deal DESC, discount_pct DESC, sku ASC",
     }
     order_sql = order_map.get(sort, order_map["recent"])
+    if search_order_prefix:
+        order_sql = search_order_prefix + order_sql
 
     cur.execute(_sql(conn, f"SELECT COUNT(*) AS cnt FROM products{where_sql}"), params)
     total = int(_row_to_dict(cur.fetchone()).get("cnt", 0) or 0)
@@ -4264,7 +4338,7 @@ def api_products(
             ORDER BY {order_sql}
             LIMIT ? OFFSET ?
         """),
-        params + [limit, offset],
+        params + search_order_params + [limit, offset],
     )
     items = []
     for raw_r in cur.fetchall():
@@ -4696,7 +4770,7 @@ def render_layout(
 <html lang="ar-BH" dir="rtl" data-theme="dark">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <title>{html.escape(page_title)} | صيدة 🎯</title>
     {sf.seo_head(active_nav, page_title)}
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -6156,11 +6230,11 @@ def render_layout(
                 </div>
             </a>
 
-            <div class="nav-actions">
-                <button type="button" class="theme-btn" id="themeToggleBtn" title="بدّل الوضع الليلي والنهاري">☀️</button>
+            <div class="nav-actions" id="navActionsStrip" aria-label="اختصارات الحساب والإعدادات">
+                <button type="button" class="theme-btn" id="themeToggleBtn" title="بدّل الوضع الليلي والنهاري">الوضع الفاتح</button>
                 {notification_bell_html}
                 {auth_buttons_html}
-                <button type="button" class="btn-outline" id="seedaInstall" hidden>تثبيت صيدة</button>
+                <button type="button" class="btn-outline" id="seedaInstall" hidden>تثبيت التطبيق</button>
             </div>
 
             <form class="nav-search" action="/deals" method="get">
@@ -6176,6 +6250,7 @@ def render_layout(
                 <a href="/categories" class="{nav_cls('categories')}">الأقسام</a>
                 <a href="/coupons" class="{nav_cls('coupons')}">🎟️ كوبونات</a>
                 <a href="/stores" class="{nav_cls('stores')}">المتاجر</a>
+                <a href="/play" class="{nav_cls('play')}">🎮 سلي وقتك</a>
 </nav>
         </div>
     </header>
@@ -6186,9 +6261,7 @@ def render_layout(
 
     <div id="seedaToast" class="toast-bar"></div>
 
-    <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="float-tg" aria-label="قناة صيدة على تيليجرام" title="قناة صيدة على تيليجرام">
-        <span class="float-tg-icon">✈️</span><span class="float-tg-label">قناة صيدة</span><span class="float-tg-short">تيليجرام</span>
-    </a>
+    {f'<a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener noreferrer" class="float-tg" aria-label="قناة صيدة على تيليجرام" title="قناة صيدة على تيليجرام"><span class="float-tg-label">قناة صيدة على تيليجرام</span></a>' if active_nav == 'home' else ''}
 
     <div class="modal-backdrop" id="historyModal" onclick="if(event.target===this) closeHistoryModal()">
         <div class="modal-card">
@@ -6208,14 +6281,14 @@ def render_layout(
         </div>
     </div>
 
-    {seeda_ui.footer(logo_visual, TELEGRAM_CHANNEL_URL, html.escape)}
+    {seeda_ui.footer(logo_visual, TELEGRAM_CHANNEL_URL if active_nav == 'home' else '', html.escape)}
 
     <script>
         (function() {{
             const saved = localStorage.getItem('seeda_bh_theme') || 'dark';
             document.documentElement.setAttribute('data-theme', saved);
             const btn = document.getElementById('themeToggleBtn');
-            if (btn) btn.textContent = saved === 'dark' ? '☀️' : '🌙';
+            if (btn) btn.textContent = saved === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن';
             const qParam = new URLSearchParams(window.location.search).get('q');
             const gInput = document.getElementById('globalSearchInput');
             if (qParam && gInput && !gInput.value && window.location.pathname === '/deals') gInput.value = qParam;
@@ -6226,7 +6299,7 @@ def render_layout(
             const next = current === 'dark' ? 'light' : 'dark';
             document.documentElement.setAttribute('data-theme', next);
             localStorage.setItem('seeda_bh_theme', next);
-            this.textContent = next === 'dark' ? '☀️' : '🌙';
+            this.textContent = next === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن';
         }});
 
         function showToast(msg) {{
@@ -6319,12 +6392,18 @@ def render_layout(
                 const x = e.pageX - el.offsetLeft;
                 const walk = (x - startX) * 1.35;
                 if (Math.abs(walk) > 6) moved = true;
-                el.scrollLeft = scrollLeft - walk;
+                el.scrollLeft = scrollLeft + (getComputedStyle(el).direction === 'rtl' ? walk : -walk);
             }});
             el.addEventListener('click', (e) => {{
                 if (moved) {{ e.preventDefault(); e.stopPropagation(); moved = false; }}
             }}, true);
         }}
+        enableDragScroll('navActionsStrip');
+        // iOS Safari may still allow gesture zoom despite the viewport declaration.
+        document.addEventListener('gesturestart', ev => ev.preventDefault(), {{passive:false}});
+        document.addEventListener('gesturechange', ev => ev.preventDefault(), {{passive:false}});
+        document.addEventListener('touchstart', ev => {{ if (ev.touches && ev.touches.length > 1) ev.preventDefault(); }}, {{passive:false}});
+        document.addEventListener('touchmove', ev => {{ if (ev.touches && ev.touches.length > 1) ev.preventDefault(); }}, {{passive:false}});
 
         function getDecimalsByStore(storeKey) {{
             return ['noon_bh', 'namshi_bh', 'virgin_bh', 'jarir_bh', 'ourshopee_bh'].includes(storeKey) ? 2 : 3;
@@ -6577,7 +6656,7 @@ def render_layout(
     {notification_script}
     {extra_script}
     {sf.PWA_SCRIPT}
-    {sf.seeda_chat.widget(user)}
+    {sf.seeda_chat.widget(user) if active_nav == 'home' else ''}
     {seeda_v5.SHARE_JS}
 </body>
 </html>"""

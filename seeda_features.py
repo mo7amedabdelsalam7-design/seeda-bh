@@ -4,6 +4,7 @@ import sys
 import seeda_chat
 import seeda_ui
 import seeda_v5
+import seeda_games
 import hmac
 import json
 import logging
@@ -25,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '6.1'
+RELEASE = '6.2'
 
 
 def e(value):
@@ -341,7 +342,7 @@ def assistant_catalog(question, limit=12):
         if budget is not None: conditions.append('current_price<=?');params.append(budget)
         if 'phone' in words.split() or 'laptop' in words.split() or 'iphone' in words.split():
             # Exclude common accessory-only titles for explicit device queries.
-            for accessory in ('case for','phone case','screen protector','laptop sleeve','كفر','جراب','حماية شاشة'):
+            for accessory in ('case for','phone case','screen protector','laptop sleeve','كفر','جراب','حافظة','حافظه','غطاء','cover','case','protector','شاحن','charger','كابل','cable','power bank','باور بنك','حماية شاشة'):
                 conditions.append('LOWER(name) NOT LIKE ?');params.append('%'+accessory+'%')
         sql(conn,cur,'SELECT sku,store,name,current_price,image_url,product_url,updated_at FROM products WHERE '+' AND '.join(conditions)+' ORDER BY current_price ASC LIMIT ?',(*params, min(60,max(1,int(limit)))))
         rows=cur.fetchall()
@@ -575,6 +576,7 @@ def install(app, module):
     seeda_ui.install(app, sys.modules[__name__])
     seeda_v5.install(app, sys.modules[__name__])
     seeda_v5.install_actions(app, sys.modules[__name__])
+    seeda_games.install(app, sys.modules[__name__])
 
     @app.post('/api/targets/{target_id}/settings')
     async def settings_route(target_id:int, request:Request):
@@ -1007,18 +1009,22 @@ def install(app, module):
         const tabs=[...document.querySelectorAll('[data-admin-open]')],panels=[...document.querySelectorAll('[data-admin-panel]')];
         function open(name){tabs.forEach(x=>x.classList.toggle('active',x.dataset.adminOpen===name));panels.forEach(p=>{const active=p.dataset.adminPanel===name;p.hidden=!active;p.classList.toggle('active',active)})}
         tabs.forEach(b=>b.onclick=()=>open(b.dataset.adminOpen));if(new URLSearchParams(location.search).has('user_q'))open('users');
-        document.querySelectorAll('[data-admin-review-form]').forEach(form=>form.addEventListener('submit',async ev=>{
-            ev.preventDefault();const submitter=ev.submitter;const state=submitter&&submitter.value;let status=form.querySelector('.admin-action-status');
-            if(!state)return;if(!status){status=document.createElement('span');status.className='admin-action-status';status.setAttribute('role','status');form.append(status)}
-            const buttons=[...form.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);status.textContent='جارٍ حفظ القرار...';
-            const payload=new FormData(form);payload.set('state',state);
-            try{const response=await fetch(form.action,{method:'POST',body:payload,headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'},cache:'no-store'});let data={};try{data=await response.json()}catch{}
-                if(!response.ok||!data.ok)throw Error(data.error||'تعذر حفظ القرار');
-                status.textContent=state==='approved'?'✓ تم الاعتماد والنشر':'✓ تم الرفض';status.classList.add('is-success');
-                const row=form.closest('tr');if(row){row.classList.add('admin-row-reviewed');row.style.opacity='.55';row.style.transition='opacity .25s ease'}
-                buttons.forEach(b=>b.remove());const pending=document.querySelector('.admin-kpi strong');if(form.action.includes('/listing/')&&pending&&pending.textContent.trim()!=='0')pending.textContent=String(Math.max(0,Number(pending.textContent)-1));
-            }catch(error){status.textContent=error.message;buttons.forEach(b=>b.disabled=false)}
-        }));
+        document.querySelectorAll('[data-admin-review-form]').forEach(form=>{
+            form.querySelectorAll('button[name="state"]').forEach(button=>button.addEventListener('click',()=>{form.dataset.pendingState=button.value}));
+            form.addEventListener('submit',async ev=>{
+                ev.preventDefault();const state=(ev.submitter&&ev.submitter.value)||form.dataset.pendingState||'';let status=form.querySelector('.admin-action-status');
+                if(!state)return;if(!status){status=document.createElement('span');status.className='admin-action-status';status.setAttribute('role','status');form.append(status)}
+                const buttons=[...form.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);status.textContent='جارٍ حفظ القرار...';
+                const payload=new FormData(form);payload.set('state',state);
+                try{const response=await fetch(form.action,{method:'POST',body:payload,credentials:'same-origin',headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'},cache:'no-store'});let data={};try{data=await response.json()}catch{}
+                    if(!response.ok||!data.ok)throw Error(data.error||'تعذر حفظ القرار');
+                    status.textContent=state==='approved'?'✓ تم اعتماد الحساب':'✓ تم رفض الطلب';status.classList.add('is-success');
+                    const row=form.closest('tr');if(row){row.classList.add('admin-row-reviewed');row.style.opacity='.62';row.style.transition='opacity .25s ease';if(row.cells[1])row.cells[1].textContent=state==='approved'?'تم الاعتماد':'مرفوض'}
+                    buttons.forEach(b=>b.remove());
+                    const kpis=[...document.querySelectorAll('.admin-kpi strong')];const index=form.action.includes('/verify/')?4:3;const count=kpis[index];if(count&&count.textContent.trim()!=='0')count.textContent=String(Math.max(0,Number(count.textContent)-1));
+                }catch(error){status.textContent=error.message;buttons.forEach(b=>b.disabled=false)}
+            });
+        });
         document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});if(r.ok)location.reload();else b.disabled=false}catch{b.disabled=false}});
         })();</script>'''
         result=page(request,'لوحة الإدارة',body,'admin',script)

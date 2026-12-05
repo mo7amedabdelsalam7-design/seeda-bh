@@ -194,7 +194,7 @@ def strict_catalog(sf,query,budget=None,limit=12,kind_override=None,allow_access
     if budget is not None:conditions.append('current_price<=?');params.append(budget)
     if not accessories and kind in ('laptop','phone','watch'):
         conditions.append('current_price>=?');params.append({'laptop':35,'phone':15,'watch':2}[kind])
-        excluded={'phone':('جراب','كفر','واقي شاش','حمايه شاش','screen protector','tempered glass','phone case','lens protector','حمايه عدس','حمايه الكاميرا'),'laptop':('sheets','stationery','laptop sleeve','laptop bag','كراسه','دفتر','حقيبه لابتوب','شنطه لابتوب','cooling pad'),'watch':('watch band','replacement strap','screen protector','سوار بديل')}[kind]
+        excluded={'phone':('جراب','كفر','حافظة','حافظه','غطاء','واقي شاش','حمايه شاش','حماية شاشة','screen protector','tempered glass','phone case','case','cover','protector','lens protector','حمايه عدس','حمايه الكاميرا','شاحن','charger','كابل','cable','power bank','باور بنك'),'laptop':('sheets','stationery','laptop sleeve','laptop bag','كراسه','دفتر','حقيبه لابتوب','شنطه لابتوب','cooling pad'),'watch':('watch band','replacement strap','screen protector','سوار بديل')}[kind]
         for a in excluded:conditions.append(field+' NOT LIKE ?');params.append('%'+a+'%')
     # Bounded candidate pool, without filling it with accessories priced at 1–2 BHD.
     with sf.database() as (conn,cur):
