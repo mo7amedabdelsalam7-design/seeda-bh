@@ -2,7 +2,7 @@
 import os, time, json, secrets, hashlib, base64, re, hmac, logging
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
 from fastapi import Request, Form, File, UploadFile
 from fastapi.responses import RedirectResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,9 +54,39 @@ def schema(conn):
         f'''CREATE TABLE IF NOT EXISTS v5_game_challenges(
             id TEXT PRIMARY KEY, price {real} NOT NULL, created_at {real} NOT NULL,
             consumed_at {real})''',
+        f'''CREATE TABLE IF NOT EXISTS v63_listing_edits(
+            id TEXT PRIMARY KEY, listing_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', admin_note TEXT,
+            created_at {real} NOT NULL, reviewed_at {real})''',
+        f'''CREATE TABLE IF NOT EXISTS v63_admin_threads(
+            user_id INTEGER PRIMARY KEY, created_at {real} NOT NULL, updated_at {real} NOT NULL,
+            admin_unread INTEGER NOT NULL DEFAULT 0, user_unread INTEGER NOT NULL DEFAULT 0)''',
+        f'''CREATE TABLE IF NOT EXISTS v63_admin_messages(
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, sender_role TEXT NOT NULL,
+            body TEXT NOT NULL, created_at {real} NOT NULL, read_at {real})''',
+        f'''CREATE TABLE IF NOT EXISTS v63_game_sessions(
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, game TEXT NOT NULL,
+            started_at {real} NOT NULL, expires_at {real} NOT NULL,
+            last_submit_at {real}, submissions INTEGER NOT NULL DEFAULT 0)''',
+        f'''CREATE TABLE IF NOT EXISTS v63_game_scores(
+            user_id INTEGER NOT NULL, game TEXT NOT NULL, week_start TEXT NOT NULL,
+            best_score INTEGER NOT NULL, updated_at {real} NOT NULL,
+            PRIMARY KEY(user_id,game,week_start))''',
     ]
     for statement in statements:
         c.execute(statement)
+
+    # Additive account moderation columns; existing users and sessions remain intact.
+    user_migrations = {'is_banned': 'INTEGER NOT NULL DEFAULT 0', 'ban_reason': 'TEXT', 'banned_at': real}
+    if getattr(conn, 'kind', '') == 'pg':
+        for name, kind in user_migrations.items():
+            c.execute(f'ALTER TABLE users ADD COLUMN IF NOT EXISTS {name} {kind}')
+    else:
+        c.execute('PRAGMA table_info(users)')
+        user_columns = {row['name'] for row in c.fetchall()}
+        for name, kind in user_migrations.items():
+            if name not in user_columns:
+                c.execute(f'ALTER TABLE users ADD COLUMN {name} {kind}')
 
     # Safe additive migration for databases that already have the V5 text-only chat.
     migrations = {
@@ -95,6 +125,10 @@ def schema(conn):
         'CREATE INDEX IF NOT EXISTS v5_thread_buyer ON v5_threads(buyer_id)',
         'CREATE INDEX IF NOT EXISTS v5_reviews_seller ON v5_reviews(seller_id)',
         'CREATE INDEX IF NOT EXISTS v5_push_user ON v5_push(user_id)',
+        'CREATE INDEX IF NOT EXISTS v63_listing_edits_state ON v63_listing_edits(state,created_at)',
+        'CREATE INDEX IF NOT EXISTS v63_admin_messages_user ON v63_admin_messages(user_id,created_at)',
+        'CREATE INDEX IF NOT EXISTS v63_game_sessions_user ON v63_game_sessions(user_id,game,expires_at)',
+        'CREATE INDEX IF NOT EXISTS v63_game_scores_week ON v63_game_scores(week_start,best_score DESC)',
     ]:
         c.execute(statement)
 
@@ -129,6 +163,46 @@ def member(db, cursor, thread_id, user_id):
             'SELECT * FROM v5_threads WHERE id=? AND (buyer_id=? OR seller_id=?)',
             (thread_id, user_id, user_id))
     return cursor.fetchone()
+
+
+def validate_listing_edit(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('بيانات التعديل غير صالحة.')
+    title = str(payload.get('title') or '').strip()
+    description = str(payload.get('description') or '').strip()
+    category = str(payload.get('category') or '').strip()
+    condition = str(payload.get('condition') or '').strip()
+    area = str(payload.get('area') or '').strip()
+    if not 5 <= len(title) <= 120:
+        raise ValueError('عنوان الإعلان لازم يكون من 5 إلى 120 حرف.')
+    if not 10 <= len(description) <= 2000:
+        raise ValueError('الوصف لازم يكون من 10 إلى 2000 حرف.')
+    if category not in SF.A.USED_CATEGORIES:
+        raise ValueError('اختار قسماً صحيحاً.')
+    if condition not in SF.A.USED_CONDITIONS:
+        raise ValueError('اختار حالة المنتج بشكل صحيح.')
+    if area not in SF.A.BAHRAIN_AREAS:
+        raise ValueError('اختار منطقة صحيحة في البحرين.')
+    price = SF.number(payload.get('price'), maximum=1000000)
+    if price is None:
+        raise ValueError('اكتب سعراً صحيحاً بالدينار البحريني.')
+    whatsapp = re.sub(r'[^0-9+]', '', str(payload.get('whatsapp') or ''))[:20]
+    telegram = re.sub(r'[^A-Za-z0-9_]', '', str(payload.get('telegram') or '').strip().lstrip('@'))[:40]
+    if not whatsapp and not telegram:
+        raise ValueError('لازم توفر رقم واتساب أو حساب تيليجرام للتواصل.')
+    result = {
+        'title': title, 'description': description, 'category': category,
+        'condition': condition, 'area': area, 'price': price,
+        'negotiable': 1 if payload.get('negotiable') in (True, 1, '1', 'true', 'on', 'yes') else 0,
+        'has_box': 1 if payload.get('has_box') in (True, 1, '1', 'true', 'on', 'yes') else 0,
+        'has_warranty': 1 if payload.get('has_warranty') in (True, 1, '1', 'true', 'on', 'yes') else 0,
+        'whatsapp': whatsapp, 'telegram': telegram,
+        'images': payload.get('images') if isinstance(payload.get('images'), list) else None,
+    }
+    if result_images := (payload.get('images') if isinstance(payload.get('images'), list) else None):
+        if len(result_images) > 4 or any(not isinstance(x,str) or not x.startswith('/static/uploads/used/') or len(x)>300 for x in result_images):
+            raise ValueError('الصور المختارة غير صالحة.')
+    return result
 
 
 def get_or_create_thread(db, cursor, listing_id, buyer_id, seller_id):
@@ -291,6 +365,7 @@ def admin_panel():
             ('SELECT COUNT(*) AS n FROM v5_push', 'push'),
             ("SELECT COUNT(*) AS n FROM used_listings WHERE status='pending'", 'pending'),
             ("SELECT COUNT(*) AS n FROM v5_verifications WHERE state='pending'", 'verify'),
+            ("SELECT COUNT(*) AS n FROM v63_listing_edits WHERE state='pending'", 'edits'),
         ]
         counts = {}
         for query, key in queries:
@@ -300,6 +375,8 @@ def admin_panel():
         verifications = cursor.fetchall()
         execute(db, cursor, "SELECT id,title,description,price,area,status FROM used_listings WHERE status='pending' ORDER BY created_at DESC LIMIT 50")
         pending = cursor.fetchall()
+        execute(db, cursor, "SELECT e.id,e.listing_id,e.user_id,e.payload,e.created_at,u.name,u.email,l.title AS current_title FROM v63_listing_edits e LEFT JOIN users u ON u.id=e.user_id LEFT JOIN used_listings l ON l.id=e.listing_id WHERE e.state='pending' ORDER BY e.created_at DESC LIMIT 50")
+        edit_requests = cursor.fetchall()
         execute(db, cursor, "SELECT action,subject,created_at FROM v5_admin_audit ORDER BY created_at DESC LIMIT 30")
         logs = cursor.fetchall()
 
@@ -318,17 +395,34 @@ def admin_panel():
         <input name="note" maxlength="300" placeholder="سبب القرار">
         <button type="submit" name="state" value="approved" class="btn-outline">نشر</button>
         <button type="submit" name="state" value="rejected" class="btn-outline">رفض</button></form>'''] for row in pending]
+    edit_rows=[]
+    for row in edit_requests:
+        try:
+            payload=json.loads(row.get('payload') or '{}')
+        except Exception:
+            payload={}
+        summary=f"<strong>#{int(row['listing_id'])} {e(row.get('current_title') or 'إعلان')}</strong><small>{e(row.get('name') or 'مستخدم صيدة')} · {e(row.get('email') or '')}</small>"
+        photos=payload.get('images') if isinstance(payload.get('images'),list) else None
+        photo_html=''.join(f'<img src="{e(url)}" alt="صورة مقترحة للتعديل" loading="lazy">' for url in (photos or []) if isinstance(url,str) and url.startswith('/static/uploads/used/'))
+        photo_note='سيتم حذف الصور الحالية' if photos==[] else ('صور جديدة مرفقة: '+str(len(photos)) if photos else 'الصور الحالية بدون تغيير')
+        details=f"""{e(payload.get('title') or '')}<br><small>السعر: {e(payload.get('price') or '')} BHD · {e(payload.get('area') or '')} · {e(payload.get('category') or '')}</small><br><small>{e(photo_note)}</small><div class="admin-edit-photo-preview">{photo_html}</div>"""
+        actions=f'''<form method="post" action="/admin/v63/listing-edit/{e(row['id'])}" class="admin-inline-actions" data-admin-review-form><input name="note" maxlength=300 placeholder="سبب الرفض (اختياري)"><button type="submit" name="state" value="approved" class="btn-primary">اعتماد التعديل</button><button type="submit" name="state" value="rejected" class="btn-outline">رفض</button></form>'''
+        edit_rows.append([summary,details,e(SF.A.format_time_ago(row['created_at'])),actions])
     audit_rows = [[e(row['action']), e(row['subject']), e(SF.A.format_time_ago(row['created_at']))] for row in logs]
     return f'''<div class="admin-market-tools">
         <div class="admin-kpi-grid">
             <div class="admin-kpi"><strong>{counts['pending']}</strong><span>إعلانات تنتظر المراجعة</span></div>
             <div class="admin-kpi"><strong>{counts['verify']}</strong><span>طلبات توثيق معلّقة</span></div>
+            <div class="admin-kpi"><strong>{counts['edits']}</strong><span>طلبات تعديل معلّقة</span></div>
             <div class="admin-kpi"><strong>{counts['threads']}</strong><span>محادثة</span></div>
             <div class="admin-kpi"><strong>{counts['messages']}</strong><span>رسالة محفوظة</span></div>
             <div class="admin-kpi"><strong>{counts['push']}</strong><span>اشتراك إشعارات</span></div>
         </div>
         <section class="admin-subsection"><h3>🛍️ مراجعة إعلانات المستعمل</h3>
             {SF.table(['الإعلان','القرار'], listing_rows)}</section>
+        <section class="admin-subsection"><h3>✏️ طلبات تعديل الإعلانات</h3>
+            <p class="admin-note">لا تتغير بيانات الإعلان المنشور إلا بعد اعتمادك للتعديل.</p>
+            {SF.table(['الإعلان وصاحبه','البيانات المطلوبة','تاريخ الطلب','القرار'], edit_rows) if edit_rows else '<p class="muted">لا توجد طلبات تعديل معلّقة.</p>'}</section>
         <section class="admin-subsection"><h3>🛡️ طلبات توثيق البائعين</h3>
             <p class="admin-note">التوثيق مراجعة يدوية؛ لا تعتمد أي حساب قبل التحقق المناسب خارج الموقع.</p>
             {SF.table(['الحساب','الحالة','تاريخ الطلب','الإجراء'], verify_rows)}</section>
@@ -439,7 +533,8 @@ def install(app, sf):
             ('/messages', '💬 محادثاتي', ''),
             ('/offers', '🤝 عروضي', ''),
             ('/profile', '👤 ملفي الشخصي', ''),
-            ('/play', '🎮 سلي وقتك', '5 ألعاب'),
+            ('/play', '🎮 سلي وقتك', '7 ألعاب'),
+            ('/support', '💬 تواصل مع إدارة صيدة', ''),
         ]
         body = '<section class="profile-dashboard"><div class="profile-dashboard-head"><div><span class="eyebrow">مساحتك في صيدة</span><h1>صيدي — كل شيء بمكانه ✨</h1><p>تابع حسابك ومحادثاتك وعروضك من لوحة واحدة.</p></div><a class="btn-primary" href="/profile">تعديل صورتي وملفي</a></div><div class="products-grid account-shortcuts">' + ''.join(
             f'<a class="stat-item account-shortcut" href="{p}"><strong>{e(n)}</strong><span>{e(label)}</span></a>' for p, label, n in links
@@ -477,7 +572,8 @@ def install(app, sf):
                 <a href="/messages"><strong>محادثاتي</strong><small>تواصل مع البائعين</small></a>
                 <a href="/offers"><strong>عروضي</strong><small>تابع عروض الأسعار</small></a>
                 <a href="/my-used"><strong>إعلاناتي</strong><small>إدارة ما تعرضه للبيع</small></a>
-                <a href="/play"><strong>🎮 سلي وقتك</strong><small>5 ألعاب وتحديات ممتعة</small></a>
+                <a href="/play"><strong>🎮 سلي وقتك</strong><small>7 ألعاب وتحديات ممتعة</small></a>
+                <a href="/support"><strong>💬 تواصل مع الإدارة</strong><small>محادثة مباشرة مع فريق صيدة</small></a>
             </div>
             <section class="profile-settings-card">
                 <div><span class="eyebrow">تخصيص حسابك</span><h2>بيانات ملفك الشخصي</h2><p class="muted">اختار الاسم والوصف اللي يظهران في ملف البائع العام.</p></div>
@@ -933,6 +1029,98 @@ def install(app, sf):
             db.commit()
         return {'ok': True}
 
+    @app.post('/api/v63/used/{listing_id}/edit-request')
+    async def used_edit_request(listing_id: int, request: Request):
+        user_id = uid(request)
+        if not user_id or not SF.same_origin(request):
+            return err('سجّل دخولك أولاً.', 401)
+        saved_images = []
+        try:
+            form = await request.form()
+            raw_payload = {key: form.get(key) for key in ('title','description','category','condition','area','price','whatsapp','telegram','negotiable','has_box','has_warranty')}
+            payload = validate_listing_edit(raw_payload)
+            uploads = [up for up in form.getlist('photos') if getattr(up, 'filename', '')][:4]
+            if form.get('remove_photos'):
+                payload['images'] = []
+            elif uploads:
+                for upload in uploads:
+                    image_url = SF.A._save_uploaded_used_image(upload)
+                    if not image_url:
+                        raise ValueError('تعذر حفظ إحدى الصور. تأكد أنها صورة سليمة وأقل من 8 ميجابايت.')
+                    saved_images.append(image_url)
+                payload['images'] = saved_images
+        except ValueError as exc:
+            if saved_images: SF.A._delete_used_image_files(saved_images)
+            return err(str(exc), 400)
+        except Exception:
+            if saved_images: SF.A._delete_used_image_files(saved_images)
+            return err('بيانات التعديل أو الصور غير صالحة.', 400)
+        now = time.time()
+        with SF.database() as (db, c):
+            suffix = ' FOR UPDATE' if getattr(db, 'kind', '') == 'pg' else ''
+            execute(db, c, 'SELECT id,user_id,status,is_sold FROM used_listings WHERE id=?' + suffix, (listing_id,))
+            listing = c.fetchone()
+            if not listing or int(listing['user_id']) != user_id:
+                if saved_images: SF.A._delete_used_image_files(saved_images)
+                return err('ما تقدر تعدل إعلان مو تابع لحسابك.', 403)
+            if int(listing.get('is_sold') or 0):
+                if saved_images: SF.A._delete_used_image_files(saved_images)
+                return err('ما تقدر تعدل إعلان تم بيعه.', 409)
+            execute(db, c, "SELECT id FROM v63_listing_edits WHERE listing_id=? AND user_id=? AND state='pending' LIMIT 1", (listing_id,user_id))
+            if c.fetchone():
+                if saved_images: SF.A._delete_used_image_files(saved_images)
+                return err('عندك طلب تعديل قيد المراجعة بالفعل.', 409)
+            edit_id = secrets.token_hex(16)
+            execute(db, c, 'INSERT INTO v63_listing_edits(id,listing_id,user_id,payload,state,created_at) VALUES (?,?,?,?,?,?)',
+                    (edit_id, listing_id, user_id, json.dumps(payload,ensure_ascii=False), 'pending', now))
+            db.commit()
+        return {'ok':True,'edit_id':edit_id,'state':'pending'}
+
+    @app.get('/support', response_class=SF.HTMLResponse)
+    def support_page(request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return RedirectResponse('/login', 303)
+        body = '''<section class="support-chat-page"><div class="messages-page-head"><div><span class="eyebrow">مركز المساعدة</span><h1>محادثتك مع إدارة صيدة 💬</h1><p>اكتب استفسارك أو بلاغك، وفريق صيدة بيرد عليك من هنا.</p></div><a class="btn-outline" href="/me">حسابي</a></div><div class="support-chat-box"><div id="supportChatLog" class="wa-chat-log" role="log" aria-live="polite"></div><p id="supportChatStatus" class="wa-chat-status" role="status"></p><form id="supportChatForm" class="wa-chat-compose"><textarea id="supportChatText" rows="1" maxlength="1200" placeholder="اكتب رسالتك لإدارة صيدة..."></textarea><button type="submit">إرسال</button></form></div></section>'''
+        script = r'''<script>(()=>{const log=document.getElementById('supportChatLog'),form=document.getElementById('supportChatForm'),input=document.getElementById('supportChatText'),status=document.getElementById('supportChatStatus');let last='';function add(m){const a=document.createElement('article');a.className='wa-message '+(m.mine?'wa-mine':'wa-theirs');const p=document.createElement('p');p.textContent=m.body;a.append(p);const meta=document.createElement('div');meta.className='wa-message-meta';const who=document.createElement('small');who.textContent=m.mine?'أنت':'إدارة صيدة';const tm=document.createElement('time');tm.textContent=new Date(Number(m.created_at)*1000).toLocaleString('ar-BH',{hour:'2-digit',minute:'2-digit'});meta.append(who,tm);a.append(meta);log.append(a)}async function load(){try{const r=await fetch('/api/support/messages',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json(),key=JSON.stringify(d.items);if(key===last)return;const bottom=log.scrollHeight-log.scrollTop-log.clientHeight<100;last=key;log.replaceChildren();(d.items||[]).forEach(add);if(bottom)log.scrollTop=log.scrollHeight}catch(e){status.textContent='تعذر تحميل المحادثة حالياً'}}form.onsubmit=async e=>{e.preventDefault();const body=input.value.trim();if(!body)return;const b=form.querySelector('button');b.disabled=true;try{const r=await fetch('/api/support/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'تعذر إرسال الرسالة');input.value='';status.textContent='تم إرسال رسالتك لإدارة صيدة';last='';await load()}catch(e){status.textContent=e.message}finally{b.disabled=false}};load();setInterval(()=>{if(!document.hidden)load()},5000)})();</script>'''
+        return SF.private_page(request, 'محادثة إدارة صيدة', body, '', script)
+
+    @app.get('/api/support/messages')
+    def support_messages(request: Request):
+        user_id = uid(request)
+        if not user_id:
+            return err('سجّل دخولك أولاً.', 401)
+        now = time.time()
+        with SF.database() as (db, c):
+            execute(db, c, 'INSERT INTO v63_admin_threads(user_id,created_at,updated_at,admin_unread,user_unread) VALUES (?,?,?,?,0) ON CONFLICT(user_id) DO NOTHING', (user_id, now, now, 0))
+            execute(db, c, "UPDATE v63_admin_messages SET read_at=COALESCE(read_at,?) WHERE user_id=? AND sender_role='admin' AND read_at IS NULL", (now, user_id))
+            execute(db, c, 'UPDATE v63_admin_threads SET user_unread=0,updated_at=? WHERE user_id=?', (now, user_id))
+            execute(db, c, 'SELECT id,sender_role,body,created_at,read_at FROM (SELECT id,sender_role,body,created_at,read_at FROM v63_admin_messages WHERE user_id=? ORDER BY created_at DESC LIMIT 200) recent ORDER BY created_at ASC', (user_id,))
+            rows = c.fetchall(); db.commit()
+        return {'items':[{'id':r['id'],'mine':r['sender_role']=='user','body':r['body'],'created_at':r['created_at'],'read_at':r.get('read_at')} for r in rows]}
+
+    @app.post('/api/support/messages')
+    async def support_send(request: Request):
+        user_id = uid(request)
+        if not user_id or not SF.same_origin(request):
+            return err('سجّل دخولك أولاً.', 401)
+        try:
+            payload = await request.json(); body = str(payload.get('body') or '').strip()
+        except Exception:
+            return err('رسالة غير صالحة.', 400)
+        if not 1 <= len(body) <= 1200:
+            return err('اكتب رسالة من 1 إلى 1200 حرف.', 400)
+        now = time.time()
+        with SF.database() as (db, c):
+            execute(db, c, "SELECT COUNT(*) AS n FROM v63_admin_messages WHERE user_id=? AND sender_role='user' AND created_at>?", (user_id, now-60))
+            if int(c.fetchone()['n'] or 0) >= 10:
+                return err('انتظر قليلاً قبل إرسال رسائل إضافية.', 429)
+            execute(db, c, 'INSERT INTO v63_admin_threads(user_id,created_at,updated_at,admin_unread,user_unread) VALUES (?,?,?,?,0) ON CONFLICT(user_id) DO NOTHING', (user_id, now, now, 0))
+            execute(db, c, 'INSERT INTO v63_admin_messages(id,user_id,sender_role,body,created_at) VALUES (?,?,?,?,?)', (secrets.token_hex(16), user_id, 'user', body, now))
+            execute(db, c, 'UPDATE v63_admin_threads SET admin_unread=admin_unread+1,updated_at=? WHERE user_id=?', (now, user_id))
+            db.commit()
+        return {'ok':True}
+
 
 def install_admin(app,admin_ok):
     def wants_json(request):
@@ -1005,6 +1193,119 @@ def install_admin(app,admin_ok):
             db.commit()
         SF.A._invalidate_summary_cache()
         return {'ok':True,'state':state,'listing_id':listing_id} if wants_json(request) else RedirectResponse('/admin',303)
+
+    @app.post('/admin/v63/listing-edit/{edit_id}')
+    async def review_listing_edit(edit_id: str, request: Request):
+        if not admin_ok(request) or not SF.same_origin(request):
+            return err('انتهت جلسة الإدارة أو لا تملك صلاحية تنفيذ القرار.', 403)
+        try:
+            form = await request.form()
+            state = str(form.get('state') or '').strip()
+            note = str(form.get('note') or '').strip()[:300]
+        except Exception:
+            return err('طلب غير صالح.', 400)
+        if state not in ('approved', 'rejected') or not re.fullmatch(r'[a-f0-9]{32}', edit_id):
+            return err('اختار اعتماد أو رفض طلب التعديل.', 400)
+        with SF.database() as (db, c):
+            suffix = ' FOR UPDATE' if getattr(db, 'kind', '') == 'pg' else ''
+            execute(db, c, 'SELECT * FROM v63_listing_edits WHERE id=?' + suffix, (edit_id,))
+            edit = c.fetchone()
+            if not edit:
+                return err('طلب التعديل غير موجود.', 404)
+            if edit.get('state') != 'pending':
+                return {'ok':True,'state':edit['state'],'already_reviewed':True} if wants_json(request) else RedirectResponse('/admin',303)
+            payload = validate_listing_edit(json.loads(edit['payload']))
+            old_images = None
+            if state == 'approved':
+                execute(db,c,'SELECT images_json FROM used_listings WHERE id=? AND user_id=?',(edit['listing_id'],edit['user_id']))
+                current_listing = c.fetchone()
+                if not current_listing:
+                    return err('الإعلان غير موجود أو تغيّر مالكه.',409)
+                old_images = current_listing.get('images_json')
+                new_images_json = json.dumps(payload['images'],ensure_ascii=False) if payload.get('images') is not None else None
+                execute(db, c, '''UPDATE used_listings SET title=?,description=?,category=?,condition=?,area=?,price=?,
+                    negotiable=?,has_box=?,has_warranty=?,whatsapp=?,telegram=?,images_json=COALESCE(?,images_json),updated_at=? WHERE id=? AND user_id=?''',
+                    (payload['title'],payload['description'],payload['category'],payload['condition'],payload['area'],payload['price'],
+                     payload['negotiable'],payload['has_box'],payload['has_warranty'],payload['whatsapp'],payload['telegram'],new_images_json,time.time(),edit['listing_id'],edit['user_id']))
+                if c.rowcount != 1:
+                    return err('تعذر تحديث الإعلان؛ ربما تم حذفه أو تغيّر مالكه.', 409)
+            execute(db, c, "UPDATE v63_listing_edits SET state=?,admin_note=?,reviewed_at=? WHERE id=? AND state='pending'", (state,note,time.time(),edit_id))
+            if c.rowcount != 1:
+                return err('تمت مراجعة الطلب من جلسة أخرى. حدّث الصفحة.', 409)
+            audit(db,c,'listing_edit_'+state,edit_id)
+            SF.notice(db,c,int(edit['user_id']),'listing_edit','تمت مراجعة طلب تعديل إعلانك', 'تم اعتماد التعديلات ونشرها.' if state=='approved' else 'تم رفض التعديلات.' + ((' السبب: '+note) if note else ''),'/my-used')
+            db.commit()
+        if state == 'approved' and payload.get('images') is not None:
+            SF.A._delete_used_image_files(old_images)
+        elif state == 'rejected' and payload.get('images') is not None:
+            SF.A._delete_used_image_files(payload['images'])
+        SF.A._invalidate_summary_cache()
+        return {'ok':True,'state':state,'edit_id':edit_id} if wants_json(request) else RedirectResponse('/admin',303)
+
+    @app.post('/admin/v63/users/{user_id}/ban')
+    async def moderate_user(user_id: int, request: Request):
+        if not admin_ok(request) or not SF.same_origin(request):
+            return err('انتهت جلسة الإدارة أو لا تملك صلاحية تنفيذ القرار.', 403)
+        try:
+            payload = await request.json()
+            banned = bool(payload.get('banned'))
+            reason = str(payload.get('reason') or '').strip()[:300]
+        except Exception:
+            return err('بيانات الحظر غير صالحة.', 400)
+        with SF.database() as (db,c):
+            execute(db,c,'SELECT id,name,email,is_banned FROM users WHERE id=?',(user_id,)); user = c.fetchone()
+            if not user:
+                return err('الحساب غير موجود.',404)
+            if banned:
+                execute(db,c,'UPDATE users SET is_banned=1,ban_reason=?,banned_at=? WHERE id=?',(reason or 'مخالفة شروط الاستخدام',time.time(),user_id))
+                audit(db,c,'user_banned',user_id)
+            else:
+                execute(db,c,'UPDATE users SET is_banned=0,ban_reason=NULL,banned_at=NULL WHERE id=?',(user_id,))
+                audit(db,c,'user_unbanned',user_id)
+            db.commit()
+        return {'ok':True,'banned':banned,'user_id':user_id}
+
+    @app.get('/admin/messages/{user_id}', response_class=SF.HTMLResponse)
+    def admin_support_chat(user_id: int, request: Request):
+        if not admin_ok(request):
+            return RedirectResponse('/admin',303)
+        with SF.database() as (db,c):
+            execute(db,c,'SELECT id,name,email,is_banned FROM users WHERE id=?',(user_id,)); user = c.fetchone()
+            if not user:
+                return err('الحساب غير موجود.',404)
+            execute(db,c,'INSERT INTO v63_admin_threads(user_id,created_at,updated_at,admin_unread,user_unread) VALUES (?,?,?,?,0) ON CONFLICT(user_id) DO NOTHING',(user_id,time.time(),time.time(),0)); db.commit()
+        body = f'''<section class="support-chat-page"><div class="messages-page-head"><div><span class="eyebrow">محادثة إدارية خاصة</span><h1>محادثة مع {e(user.get('name') or user.get('email') or ('مستخدم #'+str(user_id)))}</h1><p>{e(user.get('email') or '')} · حساب #{user_id}</p></div><a class="btn-outline" href="/admin?user_q={quote(str(user.get('email') or user_id))}">رجوع للمستخدمين</a></div><div class="support-chat-box"><div id="supportChatLog" class="wa-chat-log" role="log" aria-live="polite"></div><p id="supportChatStatus" class="wa-chat-status" role="status"></p><form id="supportChatForm" class="wa-chat-compose"><textarea id="supportChatText" rows="1" maxlength="1200" placeholder="اكتب رسالة من إدارة صيدة..."></textarea><button type="submit">إرسال</button></form></div></section>'''
+        script = f'''<script>(()=>{{const uid={int(user_id)},log=document.getElementById('supportChatLog'),form=document.getElementById('supportChatForm'),input=document.getElementById('supportChatText'),status=document.getElementById('supportChatStatus');let last='';function add(m){{const a=document.createElement('article');a.className='wa-message '+(m.mine?'wa-mine':'wa-theirs');const p=document.createElement('p');p.textContent=m.body;a.append(p);const meta=document.createElement('div');meta.className='wa-message-meta';const who=document.createElement('small');who.textContent=m.mine?'إدارة صيدة':'المستخدم';const tm=document.createElement('time');tm.textContent=new Date(Number(m.created_at)*1000).toLocaleString('ar-BH',{{hour:'2-digit',minute:'2-digit'}});meta.append(who,tm);a.append(meta);log.append(a)}}async function load(){{try{{const r=await fetch('/admin/api/messages/'+uid,{{cache:'no-store'}});if(!r.ok)throw Error();const d=await r.json(),key=JSON.stringify(d.items);if(key===last)return;const bottom=log.scrollHeight-log.scrollTop-log.clientHeight<100;last=key;log.replaceChildren();(d.items||[]).forEach(add);if(bottom)log.scrollTop=log.scrollHeight}}catch(e){{status.textContent='تعذر تحميل المحادثة'}}}}form.onsubmit=async e=>{{e.preventDefault();const body=input.value.trim();if(!body)return;const b=form.querySelector('button');b.disabled=true;try{{const r=await fetch('/admin/api/messages/'+uid,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{body}})}});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'تعذر الإرسال');input.value='';status.textContent='تم إرسال الرسالة';last='';await load()}}catch(e){{status.textContent=e.message}}finally{{b.disabled=false}}}};load();setInterval(()=>{{if(!document.hidden)load()}},4000)}})();</script>'''
+        return SF.page(request,'محادثة إدارة صيدة',body,'admin',script)
+
+    @app.get('/admin/api/messages/{user_id}')
+    def admin_support_messages(user_id: int, request: Request):
+        if not admin_ok(request): return err('غير مصرح.',403)
+        now=time.time()
+        with SF.database() as (db,c):
+            execute(db,c,'SELECT id FROM users WHERE id=?',(user_id,));
+            if not c.fetchone(): return err('الحساب غير موجود.',404)
+            execute(db,c,"UPDATE v63_admin_messages SET read_at=COALESCE(read_at,?) WHERE user_id=? AND sender_role='user' AND read_at IS NULL",(now,user_id))
+            execute(db,c,'UPDATE v63_admin_threads SET admin_unread=0,updated_at=? WHERE user_id=?',(now,user_id))
+            execute(db,c,'SELECT id,sender_role,body,created_at,read_at FROM (SELECT id,sender_role,body,created_at,read_at FROM v63_admin_messages WHERE user_id=? ORDER BY created_at DESC LIMIT 200) recent ORDER BY created_at ASC',(user_id,)); rows=c.fetchall();db.commit()
+        return {'items':[{'id':r['id'],'mine':r['sender_role']=='admin','body':r['body'],'created_at':r['created_at'],'read_at':r.get('read_at')} for r in rows]}
+
+    @app.post('/admin/api/messages/{user_id}')
+    async def admin_support_send(user_id: int, request: Request):
+        if not admin_ok(request) or not SF.same_origin(request): return err('غير مصرح.',403)
+        try: payload=await request.json(); body=str(payload.get('body') or '').strip()
+        except Exception: return err('رسالة غير صالحة.',400)
+        if not 1<=len(body)<=1200:return err('اكتب رسالة من 1 إلى 1200 حرف.',400)
+        now=time.time()
+        with SF.database() as (db,c):
+            execute(db,c,'SELECT id FROM users WHERE id=?',(user_id,))
+            if not c.fetchone():return err('الحساب غير موجود.',404)
+            execute(db,c,'INSERT INTO v63_admin_threads(user_id,created_at,updated_at,admin_unread,user_unread) VALUES (?,?,?,?,0) ON CONFLICT(user_id) DO NOTHING',(user_id,now,now,0))
+            execute(db,c,'INSERT INTO v63_admin_messages(id,user_id,sender_role,body,created_at) VALUES (?,?,?,?,?)',(secrets.token_hex(16),user_id,'admin',body,now))
+            execute(db,c,'UPDATE v63_admin_threads SET user_unread=user_unread+1,updated_at=? WHERE user_id=?',(now,user_id))
+            SF.notice(db,c,user_id,'support','رسالة من إدارة صيدة',body[:240],'/support')
+            db.commit()
+        return {'ok':True}
 
 
 # Actions use an exact catalog URL; prices, titles and keys are read server-side.

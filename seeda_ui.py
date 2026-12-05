@@ -342,19 +342,18 @@ CSS += r"""
 .admin-action-status.is-success{color:#2DD4A7}
 .admin-row-reviewed{background:rgba(45,212,167,.035)}
 /* Motion is deliberate and short; hover effects are enabled only on pointer devices. */
-@keyframes seedaProductFlip{0%{transform:perspective(700px) rotateY(0) scale(1)}45%{transform:perspective(700px) rotateY(180deg) scale(1.04)}100%{transform:perspective(700px) rotateY(360deg) scale(1.035)}}
 @keyframes seedaIconPop{0%,100%{transform:translateY(0) rotate(0) scale(1)}35%{transform:translateY(-4px) rotate(-10deg) scale(1.16)}70%{transform:translateY(0) rotate(9deg) scale(1.08)}}
 @keyframes seedaGlowSweep{0%{transform:translateX(140%);opacity:0}30%{opacity:.45}100%{transform:translateX(-160%);opacity:0}}
 .cat-badge-icon{animation:seedaFloat 4.8s ease-in-out infinite}.store-logo-img{animation:seedaFloat 5.4s ease-in-out infinite}.cat-card:nth-child(3n+2) .cat-badge-icon,.store-card:nth-child(odd) .store-logo-img{animation-delay:.8s}
 .nav-action-btn{position:relative;overflow:hidden}
 .nav-action-btn::after,.btn-primary::after,.btn-buy::after{content:"";position:absolute;inset:0 auto 0 -45%;width:35%;transform:skewX(-20deg);background:linear-gradient(90deg,transparent,rgba(255,255,255,.28),transparent);pointer-events:none}
 @media(hover:hover) and (pointer:fine){
- .deal-card:hover .product-image-link img{animation:seedaProductFlip .72s cubic-bezier(.2,.7,.25,1);filter:drop-shadow(0 8px 12px rgba(0,0,0,.15))}
+ .deal-card:hover .product-image-link img{animation:none!important;transform:scale(1.065) translateY(-2px);filter:drop-shadow(0 10px 14px rgba(0,0,0,.20)) saturate(1.08)}
  .cat-card:hover .cat-badge-icon,.nav-action-btn:hover .nav-action-icon,.nav-link:hover .live-dot,.store-card:hover .store-logo-img{animation:seedaIconPop .55s ease}
  .nav-action-btn:hover::after,.btn-primary:hover::after,.btn-buy:hover::after{animation:seedaGlowSweep .65s ease}
  .wishlist-match-card:hover .wishlist-star-decoration{animation:seedaIconPop .6s ease}
- .used-detail-thumbnails img:hover{transform:translateY(-3px) rotateY(12deg) scale(1.05)}
- .used-detail-main-image:hover img{transform:scale(1.025) rotateY(4deg);transition:transform .35s ease}
+ .used-detail-thumbnails img:hover{transform:translateY(-3px) scale(1.045);box-shadow:0 8px 18px #0003}
+ .used-detail-main-image:hover img{transform:scale(1.035);transition:transform .35s ease}
 }
 @media(max-width:920px){.used-detail-layout{grid-template-columns:1fr}.used-detail-main-image{height:clamp(250px,58vw,420px)}}
 @media(max-width:640px){
@@ -445,14 +444,14 @@ CSS += r"""
   .deal-card,.store-card,.cat-card,.stat-item,.btn-primary,.btn-outline,.btn-buy,.btn-hist,
   .nav-link,.nav-action-btn,.theme-btn,.seeda-notice-bell,.seeda-animated-orb{transition:transform .22s var(--seeda-motion),box-shadow .22s,border-color .22s,background .22s}
   .deal-card:active,.store-card:active,.cat-card:active,.stat-item:active{transform:translateY(-3px) scale(.992);box-shadow:0 12px 26px #0003;border-color:#ff375777}
-  .deal-card:active .product-image-link img{animation:seedaProductFlip .72s cubic-bezier(.2,.7,.25,1);filter:drop-shadow(0 8px 12px rgba(0,0,0,.15))}
-  .used-detail-main-image:active img{transform:scale(1.025) rotateY(4deg)}
+  .deal-card:active .product-image-link img{animation:none!important;transform:scale(1.035);filter:drop-shadow(0 8px 12px rgba(0,0,0,.18))}
+  .used-detail-main-image:active img{transform:scale(1.02)}
   .cat-card:active .cat-badge-icon,.store-card:active .store-logo-img,.nav-link:active .live-dot{animation:seedaIconPop .55s ease}
   .nav-action-btn:active::after,.btn-primary:active::after,.btn-buy:active::after{animation:seedaGlowSweep .65s ease}
   .btn-primary:active,.btn-outline:active,.btn-buy:active,.btn-hist:active,.nav-link:active,
   .nav-action-btn:active,.theme-btn:active,.seeda-notice-bell:active{transform:translateY(-2px) scale(.98)}
   .wishlist-match-card:active .wishlist-star-decoration{animation:seedaIconPop .6s ease}
-  .used-detail-thumbnails img:active{transform:translateY(-3px) rotateY(12deg) scale(1.05)}
+  .used-detail-thumbnails img:active{transform:translateY(-2px) scale(1.035)}
   .seeda-animated-orb:active img{transform:scale(1.06)}
 }
 #navActionsStrip .seeda-notice-panel{position:fixed;top:clamp(78px,12vh,150px);right:12px;left:auto;width:min(370px,calc(100vw - 24px));z-index:10010}
@@ -490,5 +489,47 @@ CSS += r"""
 .profile-details-form input,.profile-details-form textarea{width:100%;padding:10px 12px;border:1px solid var(--border-color);border-radius:11px;background:var(--bg-input);color:var(--text-primary);font:inherit}
 .profile-form-status{font-size:.78rem;color:var(--bh-green)}.seller-bio{color:var(--text-secondary);line-height:1.8}
 @media(max-width:640px){.profile-settings-card{grid-template-columns:1fr;padding:13px}.profile-action-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+"""
+
+
+CSS += r"""
+<style id="seeda-v63-polish-responsive">
+/* Product cards: a clean, non-mirroring premium motion. */
+.deal-card{isolation:isolate;transform:translateZ(0);will-change:transform}.deal-thumb img,.product-image-link img{backface-visibility:hidden;transform-origin:center;transition:transform .38s cubic-bezier(.2,.75,.24,1),filter .38s ease}.deal-card:hover{box-shadow:0 20px 42px rgba(0,0,0,.26),0 0 0 1px rgba(255,55,87,.22)}.deal-card:hover .deal-thumb img{transform:scale(1.055);filter:saturate(1.08) contrast(1.025)}.deal-card:active .deal-thumb img{transform:scale(1.025)}
+.store-card,.cat-card,.nav-action-btn,.theme-btn,.seeda-notice-bell{will-change:transform}.store-card:active,.cat-card:active{filter:brightness(1.06)}
+.theme-btn,.seeda-notice-bell{width:40px!important;min-width:40px!important;height:40px!important;min-height:40px!important;padding:0!important;display:inline-flex!important;align-items:center;justify-content:center;flex:0 0 40px!important}.theme-icon{font-size:1.15rem;line-height:1}.seeda-bell-icon{display:block!important;width:21px;height:21px}.seeda-notice-bell .nav-action-label{display:none!important}
+html,body{touch-action:pan-x pan-y;overscroll-behavior-x:none;-webkit-text-size-adjust:100%;max-width:100%;overflow-x:clip}
+@media(max-width:640px){
+  /* Compact 4-across directories on phones, instead of a long single column. */
+  .stores-grid,.categories-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
+  .stores-grid .store-card,.categories-grid .cat-card{min-width:0!important;width:100%!important;min-height:112px!important;padding:8px 5px!important;border-radius:12px!important;gap:5px!important}
+  .stores-grid .store-card{justify-content:flex-start!important}
+  .store-icon-box{width:42px!important;height:42px!important;margin:0 auto 5px!important;border-radius:12px!important}
+  .store-logo-img{max-width:38px!important;max-height:38px!important}
+  .store-card strong,.store-card h3,.store-card .store-name{font-size:.62rem!important;line-height:1.28!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important;min-height:2.5em}
+  .store-card small,.store-card .store-meta{font-size:.52rem!important;line-height:1.2!important}
+  .categories-grid .cat-card{flex-direction:column!important;justify-content:center!important;align-items:center!important;text-align:center!important}
+  .categories-grid .cat-card>div{flex-direction:column!important;align-items:center!important;gap:5px!important;min-width:0!important;width:100%}
+  .cat-badge-icon{width:36px!important;height:36px!important;font-size:1rem!important;border-radius:10px!important}
+  .cat-card strong,.cat-card h3,.cat-card span{font-size:.61rem!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
+  .cat-arrow{display:none!important}
+  /* Remove large decorative glow layers that can look like a white beam on iOS. */
+  .hero-box::before,.hero-box::after{display:none!important;animation:none!important}
+  .hero-box{background-image:linear-gradient(135deg,rgba(255,42,68,.10),var(--bg-surface) 70%)!important;overflow:hidden!important}
+  input,textarea,select{font-size:16px!important}
+}
+@media(max-width:350px){.stores-grid,.categories-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+@media(prefers-reduced-motion:reduce){.deal-card:hover .deal-thumb img,.deal-card:active .deal-thumb img{transform:none!important;filter:none!important}}
+</style>
+"""
+
+
+CSS += r"""
+<style id="seeda-v63-icon-control-override">
+#navActionsStrip .theme-btn,#navActionsStrip .seeda-notice-bell{width:40px!important;min-width:40px!important;max-width:40px!important;height:40px!important;min-height:40px!important;padding:0!important;flex:0 0 40px!important;border-radius:12px!important;display:inline-flex!important;align-items:center!important;justify-content:center!important}
+#navActionsStrip .seeda-notice-bell svg.seeda-bell-icon{display:block!important;visibility:visible!important}
+#navActionsStrip .seeda-notice-wrap{min-width:40px!important;width:40px!important;flex:0 0 40px!important}
+#navActionsStrip .theme-btn .theme-icon{display:block!important;font-size:1.15rem!important;line-height:1}
 </style>
 """

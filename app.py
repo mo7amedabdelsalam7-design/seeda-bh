@@ -3669,7 +3669,7 @@ def build_notification_bell_html(user: Optional[dict]) -> str:
     return '''
     <div class="seeda-notice-wrap" id="seedaNoticeWrap">
         <button type="button" class="seeda-notice-bell" id="seedaNoticeBell" aria-label="الإشعارات" aria-expanded="false" title="الإشعارات">
-            <span class="nav-action-label">الإشعارات</span>
+            <svg class="seeda-bell-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
             <span class="seeda-notice-count" id="seedaNoticeCount" hidden></span>
         </button>
         <section class="seeda-notice-panel" id="seedaNoticePanel" hidden>
@@ -6231,7 +6231,7 @@ def render_layout(
             </a>
 
             <div class="nav-actions" id="navActionsStrip" aria-label="اختصارات الحساب والإعدادات">
-                <button type="button" class="theme-btn" id="themeToggleBtn" title="بدّل الوضع الليلي والنهاري">الوضع الفاتح</button>
+                <button type="button" class="theme-btn" id="themeToggleBtn" title="التبديل إلى الوضع الفاتح" aria-label="التبديل إلى الوضع الفاتح"><span class="theme-icon" id="themeToggleIcon" aria-hidden="true">☀️</span></button>
                 {notification_bell_html}
                 {auth_buttons_html}
                 <button type="button" class="btn-outline" id="seedaInstall" hidden>تثبيت التطبيق</button>
@@ -6288,7 +6288,7 @@ def render_layout(
             const saved = localStorage.getItem('seeda_bh_theme') || 'dark';
             document.documentElement.setAttribute('data-theme', saved);
             const btn = document.getElementById('themeToggleBtn');
-            if (btn) btn.textContent = saved === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن';
+            if (btn) {{ const icon=btn.querySelector('#themeToggleIcon'); if(icon)icon.textContent=saved==='dark'?'☀️':'🌙'; btn.title=saved==='dark'?'التبديل إلى الوضع الفاتح':'التبديل إلى الوضع الداكن'; btn.setAttribute('aria-label',btn.title); }}
             const qParam = new URLSearchParams(window.location.search).get('q');
             const gInput = document.getElementById('globalSearchInput');
             if (qParam && gInput && !gInput.value && window.location.pathname === '/deals') gInput.value = qParam;
@@ -6299,7 +6299,7 @@ def render_layout(
             const next = current === 'dark' ? 'light' : 'dark';
             document.documentElement.setAttribute('data-theme', next);
             localStorage.setItem('seeda_bh_theme', next);
-            this.textContent = next === 'dark' ? 'الوضع الفاتح' : 'الوضع الداكن';
+            const icon=this.querySelector('#themeToggleIcon');if(icon)icon.textContent=next==='dark'?'☀️':'🌙';this.title=next==='dark'?'التبديل إلى الوضع الفاتح':'التبديل إلى الوضع الداكن';this.setAttribute('aria-label',this.title);
         }});
 
         function showToast(msg) {{
@@ -6399,11 +6399,13 @@ def render_layout(
             }}, true);
         }}
         enableDragScroll('navActionsStrip');
-        // iOS Safari may still allow gesture zoom despite the viewport declaration.
-        document.addEventListener('gesturestart', ev => ev.preventDefault(), {{passive:false}});
-        document.addEventListener('gesturechange', ev => ev.preventDefault(), {{passive:false}});
-        document.addEventListener('touchstart', ev => {{ if (ev.touches && ev.touches.length > 1) ev.preventDefault(); }}, {{passive:false}});
-        document.addEventListener('touchmove', ev => {{ if (ev.touches && ev.touches.length > 1) ev.preventDefault(); }}, {{passive:false}});
+        // Keep the page at its designed scale on touch devices; preserve normal one-finger scrolling.
+        ['gesturestart','gesturechange','gestureend'].forEach(type=>document.addEventListener(type,ev=>ev.preventDefault(),{{passive:false,capture:true}}));
+        document.addEventListener('touchstart',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
+        document.addEventListener('touchmove',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
+        let seedaLastTouchEnd=0;
+        document.addEventListener('touchend',ev=>{{const now=Date.now();if(now-seedaLastTouchEnd<330&&!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();seedaLastTouchEnd=now;}},{{passive:false,capture:true}});
+        document.addEventListener('dblclick',ev=>{{if(!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();}},true);
 
         function getDecimalsByStore(storeKey) {{
             return ['noon_bh', 'namshi_bh', 'virgin_bh', 'jarir_bh', 'ourshopee_bh'].includes(storeKey) ? 2 : 3;
@@ -7696,6 +7698,7 @@ def page_used_detail(listing_id: int, request: Request):
             </div>
 
             {sf.used_controls(listing_id, user, is_owner, row)}
+            {sf.used_edit_control(listing_id, user, is_owner, row)}
         </div>
     </section>
     {seeda_v5.seller_panel(listing_id,user,is_owner,row)}

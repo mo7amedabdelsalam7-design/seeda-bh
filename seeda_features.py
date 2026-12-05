@@ -15,7 +15,7 @@ import secrets
 import time
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
 from urllib.parse import quote, urlsplit
 from xml.sax.saxutils import escape as xml_escape
@@ -944,8 +944,13 @@ def install(app, module):
             return result
         with database() as (conn,cur):
             stats=[]
+            week_start=(datetime.now(timezone.utc).date()-timedelta(days=datetime.now(timezone.utc).weekday())).isoformat()
             for label,stmt in [
                 ('المستخدمون','SELECT COUNT(*) AS n FROM users'),
+                ('الحسابات المحظورة','SELECT COUNT(*) AS n FROM users WHERE COALESCE(is_banned,0)=1'),
+                ('طلبات تعديل معلّقة',"SELECT COUNT(*) AS n FROM v63_listing_edits WHERE state='pending'"),
+                ('محادثات دعم جديدة','SELECT COUNT(*) AS n FROM v63_admin_threads WHERE admin_unread>0'),
+                ('لاعبون هذا الأسبوع',f"SELECT COUNT(DISTINCT user_id) AS n FROM v63_game_scores WHERE week_start='{week_start}'"),
                 ('المنتجات','SELECT COUNT(*) AS n FROM products'),
                 ('الاستهداف النشط','SELECT COUNT(*) AS n FROM watched_targets WHERE is_active=1'),
                 ('ربط تيليجرام','SELECT COUNT(*) AS n FROM user_telegram_links'),
@@ -964,16 +969,22 @@ def install(app, module):
             user_q=str(request.query_params.get('user_q') or '').strip()[:80]
             if user_q:
                 pattern='%'+user_q+'%'
-                cur.execute("SELECT id,name,email,created_at FROM users WHERE LOWER(COALESCE(name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) ORDER BY created_at DESC LIMIT 60",(pattern,pattern))
+                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason FROM users WHERE CAST(id AS TEXT) LIKE ? OR LOWER(COALESCE(name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) ORDER BY created_at DESC LIMIT 60",(pattern,pattern,pattern))
             else:
-                cur.execute("SELECT id,name,email,created_at FROM users ORDER BY created_at DESC LIMIT 30")
+                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason FROM users ORDER BY created_at DESC LIMIT 30")
             admin_users=cur.fetchall()
+            cur.execute("""SELECT t.user_id,t.updated_at,t.admin_unread,t.user_unread,u.name,u.email,
+                (SELECT body FROM v63_admin_messages m WHERE m.user_id=t.user_id ORDER BY m.created_at DESC LIMIT 1) AS last_body
+                FROM v63_admin_threads t JOIN users u ON u.id=t.user_id ORDER BY t.updated_at DESC LIMIT 40""")
+            support_threads=cur.fetchall()
         stat_html=''.join(f'<div class="admin-stat-card"><strong>{n}</strong><span>{e(label)}</span></div>' for label,n in stats)
         report_rows=[[f'<a href="/used/{int(r["listing_id"])}">إعلان #{int(r["listing_id"])}</a><small>المستخدم #{int(r["reporter_id"])}</small>',
                       e(r['reason']),e(A.format_time_ago(r['created_at'])),
                       f'<button class="btn-outline" data-report="{e(r["id"])}">إغلاق البلاغ</button>'] for r in reports]
         user_rows=[[e(r['id']),e(r.get('name') or 'بدون اسم'),e(r.get('email') or ''),
-                    f'<a class="btn-outline" href="/seller/{int(r["id"])}">عرض الملف</a>'] for r in admin_users]
+                    ('<span class="admin-status-off">محظور</span>' if int(r.get('is_banned') or 0) else '<span class="admin-status-ok">نشط</span>'),
+                    f'<div class="admin-user-actions"><a class="btn-outline" href="/seller/{int(r["id"])}">الملف</a><a class="btn-outline" href="/admin/messages/{int(r["id"])}">محادثة</a><button type="button" class="btn-outline" data-user-ban="{int(r["id"])}" data-banned="{int(r.get("is_banned") or 0)}">{"إلغاء الحظر" if int(r.get("is_banned") or 0) else "حظر"}</button></div>'] for r in admin_users]
+        support_rows=[[f'<strong>{e(r.get("name") or "مستخدم صيدة")}</strong><small>{e(r.get("email") or "")}</small>',e(str(r.get('last_body') or 'لا توجد رسائل')[:150]),e(A.format_time_ago(r.get('updated_at'))),f'<a class="btn-primary" href="/admin/messages/{int(r["user_id"])}">فتح المحادثة</a>',e(r.get('admin_unread') or 0)] for r in support_threads]
         monitor_html=f'''<section class="admin-subsection"><h3>📡 صحة المراقبة</h3>{table(['المهمة','آخر تشغيل','النتيجة'],[[e(r['name']),e(A.format_time_ago(r['checked_at'])),e(r['detail'])] for r in health])}
         <h3>نتائج آخر فحص لكل متجر</h3>{table(['المتجر','عدد المنتجات','نجاح آخر فحص','آخر محاولة'],[[e(r['store']),e(r['n']),e(r['good']),e(A.format_time_ago(r['latest']))] for r in stores])}
         <h3>محاولات غير ناجحة حديثة</h3>{table(['المتجر','الحالة','آخر محاولة'],[[e(r['store_name']),e(r['last_status']),e(A.format_time_ago(r['last_checked_at']))] for r in failures])}</section>'''
@@ -989,7 +1000,8 @@ def install(app, module):
                 <button type="button" class="admin-launch-card active" data-admin-open="overview"><span>📊</span><b>نظرة عامة</b><small>أرقام الموقع</small></button>
                 <button type="button" class="admin-launch-card" data-admin-open="market"><span>🛍️</span><b>سوق المستعمل</b><small>الإعلانات والتوثيق</small></button>
                 <button type="button" class="admin-launch-card" data-admin-open="reports"><span>🚩</span><b>البلاغات</b><small>{len(reports)} بلاغ مفتوح</small></button>
-                <button type="button" class="admin-launch-card" data-admin-open="users"><span>👥</span><b>المستخدمون</b><small>بحث وملفات الحسابات</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="users"><span>👥</span><b>المستخدمون</b><small>بحث وحظر ومراسلة</small></button>
+                <button type="button" class="admin-launch-card" data-admin-open="support"><span>💬</span><b>رسائل الدعم</b><small>{sum(int(x.get('admin_unread') or 0) for x in support_threads)} رسالة جديدة</small></button>
                 <button type="button" class="admin-launch-card" data-admin-open="monitor"><span>📡</span><b>المراقبة والأسعار</b><small>المتاجر والفحوصات</small></button>
                 <button type="button" class="admin-launch-card" data-admin-open="feedback"><span>💬</span><b>آراء المستخدمين</b><small>الاقتراحات والملاحظات</small></button>
                 <button type="button" class="admin-launch-card" data-admin-open="services"><span>⚙️</span><b>حالة الخدمات</b><small>الاتصالات والإعدادات</small></button>
@@ -1000,7 +1012,8 @@ def install(app, module):
             <section class="admin-tab-panel" data-admin-panel="reports" hidden><div class="admin-panel-heading"><h2>🚩 البلاغات المفتوحة</h2><p>راجع البلاغ وافتح الإعلان قبل إغلاقه.</p></div>{table(['الإعلان والمبلّغ','سبب البلاغ','التاريخ','الإجراء'],report_rows) if report_rows else '<p class="muted">لا توجد بلاغات مفتوحة.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="users" hidden><div class="admin-panel-heading"><h2>👥 إدارة المستخدمين</h2><p>ابحث عن حساب وافتح ملفه العام لمراجعة إعلاناته.</p></div>
                 <form class="admin-user-search" method="get" action="/admin"><input name="user_q" value="{e(user_q)}" maxlength="80" placeholder="ابحث بالاسم أو البريد الإلكتروني"><button class="btn-primary">بحث</button><a class="btn-outline" href="/admin">مسح</a></form>
-                {table(['رقم الحساب','الاسم','البريد الإلكتروني','الملف العام'],user_rows) if user_rows else '<p class="muted">لا توجد حسابات مطابقة.</p>'}</section>
+                {table(['رقم الحساب','الاسم','البريد الإلكتروني','الحالة','الإجراءات'],user_rows) if user_rows else '<p class="muted">لا توجد حسابات مطابقة.</p>'}</section>
+            <section class="admin-tab-panel" data-admin-panel="support" hidden><div class="admin-panel-heading"><h2>💬 رسائل الدعم الخاصة</h2><p>محادثات مباشرة بين الإدارة والمستخدمين.</p></div>{table(['المستخدم','آخر رسالة','آخر نشاط','المحادثة','رسائل جديدة'],support_rows) if support_rows else '<p class="muted">لا توجد محادثات دعم حتى الآن.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="monitor" hidden><div class="admin-panel-heading"><h2>📡 المراقبة والأسعار</h2><p>متابعة عمليات الفحص والمتاجر التي تحتاج مراجعة.</p></div>{monitor_html}</section>
             <section class="admin-tab-panel" data-admin-panel="feedback" hidden><div class="admin-panel-heading"><h2>💬 آراء المستخدمين</h2><p>اقتراحات وملاحظات العملاء.</p></div>{feedback_html}</section>
             <section class="admin-tab-panel" data-admin-panel="services" hidden><div class="admin-panel-heading"><h2>⚙️ حالة الخدمات</h2><p>حالة وجود إعدادات التشغيل فقط، من دون عرض أي مفاتيح سرية.</p></div>{table(['الخدمة','الحالة'],service_rows)}<p class="admin-note">تعديل مفاتيح الخدمات يتم من إعدادات Render Environment، وليس من هذه الصفحة.</p></section>
@@ -1018,13 +1031,14 @@ def install(app, module):
                 const payload=new FormData(form);payload.set('state',state);
                 try{const response=await fetch(form.action,{method:'POST',body:payload,credentials:'same-origin',headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'},cache:'no-store'});let data={};try{data=await response.json()}catch{}
                     if(!response.ok||!data.ok)throw Error(data.error||'تعذر حفظ القرار');
-                    status.textContent=state==='approved'?'✓ تم اعتماد الحساب':'✓ تم رفض الطلب';status.classList.add('is-success');
+                    status.textContent=form.action.includes('/listing-edit/')?(state==='approved'?'✓ تم اعتماد التعديل':'✓ تم رفض التعديل'):form.action.includes('/verify/')?(state==='approved'?'✓ تم اعتماد الحساب':'✓ تم رفض التوثيق'):(state==='approved'?'✓ تم نشر الإعلان':'✓ تم رفض الإعلان');status.classList.add('is-success');
                     const row=form.closest('tr');if(row){row.classList.add('admin-row-reviewed');row.style.opacity='.62';row.style.transition='opacity .25s ease';if(row.cells[1])row.cells[1].textContent=state==='approved'?'تم الاعتماد':'مرفوض'}
                     buttons.forEach(b=>b.remove());
-                    const kpis=[...document.querySelectorAll('.admin-kpi strong')];const index=form.action.includes('/verify/')?4:3;const count=kpis[index];if(count&&count.textContent.trim()!=='0')count.textContent=String(Math.max(0,Number(count.textContent)-1));
+                    const kpis=[...document.querySelectorAll('.admin-kpi strong')];const index=form.action.includes('/verify/')?1:form.action.includes('/listing-edit/')?2:0;const count=kpis[index];if(count&&count.textContent.trim()!=='0')count.textContent=String(Math.max(0,Number(count.textContent)-1));
                 }catch(error){status.textContent=error.message;buttons.forEach(b=>b.disabled=false)}
             });
         });
+        document.querySelectorAll('[data-user-ban]').forEach(b=>b.onclick=async()=>{const was=b.dataset.banned==='1';let reason='';if(!was){const entered=prompt('اكتب سبب الحظر (اختياري):','مخالفة شروط الاستخدام');if(entered===null)return;reason=entered;}if(!confirm(was?'تأكيد إلغاء حظر هذا الحساب؟':'تأكيد حظر هذا الحساب؟'))return;b.disabled=true;try{const r=await fetch('/admin/v63/users/'+b.dataset.userBan+'/ban',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'},body:JSON.stringify({banned:!was,reason})});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.error||'تعذر تنفيذ الإجراء');b.dataset.banned=was?'0':'1';b.textContent=was?'حظر':'إلغاء الحظر';const row=b.closest('tr');if(row&&row.cells[3])row.cells[3].innerHTML=was?'<span class="admin-status-ok">نشط</span>':'<span class="admin-status-off">محظور</span>';}catch(e){alert(e.message)}finally{b.disabled=false}});
         document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});if(r.ok)location.reload();else b.disabled=false}catch{b.disabled=false}});
         })();</script>'''
         result=page(request,'لوحة الإدارة',body,'admin',script)
@@ -1040,6 +1054,46 @@ def install(app, module):
                 seeda_v5.audit(conn,cur,'report_closed',rid)
             conn.commit()
         return {'ok':True}
+
+
+def used_edit_control(listing_id, user, owner, row):
+    if not user or not owner or row.get('is_sold') or row.get('status') != 'approved':
+        return ''
+    latest = None
+    try:
+        with database() as (db,c):
+            sql(db,c,'SELECT state,admin_note,created_at FROM v63_listing_edits WHERE listing_id=? AND user_id=? ORDER BY created_at DESC LIMIT 1',(listing_id,int(user['id'])))
+            latest=c.fetchone()
+    except Exception:
+        latest=None
+    status_html=''
+    if latest and latest.get('state')=='pending':
+        status_html='<p class="edit-request-status pending">⏳ طلب تعديلك وصل للإدارة وينتظر المراجعة.</p>'
+    elif latest and latest.get('state')=='approved':
+        status_html='<p class="edit-request-status approved">✓ آخر طلب تعديل تم اعتماده.</p>'
+    elif latest and latest.get('state')=='rejected':
+        status_html='<p class="edit-request-status rejected">لم يتم اعتماد آخر تعديل. '+e(latest.get('admin_note') or '')+'</p>'
+    category_opts=''.join(f'<option value="{e(x)}" {"selected" if x==row.get("category") else ""}>{e(x)}</option>' for x in A.USED_CATEGORIES)
+    condition_opts=''.join(f'<option value="{e(k)}" {"selected" if k==row.get("condition") else ""}>{e(v)}</option>' for k,v in A.USED_CONDITIONS.items())
+    area_opts=''.join(f'<option value="{e(x)}" {"selected" if x==row.get("area") else ""}>{e(x)}</option>' for x in A.BAHRAIN_AREAS)
+    pending=bool(latest and latest.get('state')=='pending')
+    block=f'''<section class="used-edit-request-card"><details><summary>✏️ تعديل بيانات الإعلان</summary>
+      <p class="muted">التعديلات ما تظهر للناس إلا بعد مراجعة الإدارة والموافقة عليها.</p>{status_html}
+      <form id="usedEditRequestForm" class="used-edit-request-form" data-listing="{int(listing_id)}">
+        <label>عنوان الإعلان</label><input name="title" maxlength="120" minlength="5" required value="{e(row.get('title'))}">
+        <label>الوصف</label><textarea name="description" maxlength="2000" minlength="10" rows="4" required>{e(row.get('description'))}</textarea>
+        <label>القسم</label><select name="category">{category_opts}</select>
+        <label>حالة المنتج</label><select name="condition">{condition_opts}</select>
+        <label>المنطقة</label><select name="area">{area_opts}</select>
+        <label>السعر بالدينار البحريني</label><input name="price" type="number" min="0.001" max="1000000" step="0.001" required value="{float(row.get('price') or 0):.3f}">
+        <label>رقم واتساب</label><input name="whatsapp" maxlength="20" value="{e(row.get('whatsapp') or '')}">
+        <label>اسم مستخدم تيليجرام</label><input name="telegram" maxlength="40" value="{e(row.get('telegram') or '')}">
+        <label>صور جديدة (اختياري — استبدال الصور الحالية، حتى 4 صور)</label><input type="file" name="photos" accept="image/jpeg,image/png,image/webp" multiple>
+        <div class="used-edit-checks"><label><input type="checkbox" name="remove_photos"> حذف الصور الحالية</label><label><input type="checkbox" name="negotiable" {'checked' if row.get('negotiable') else ''}> قابل للتفاوض</label><label><input type="checkbox" name="has_box" {'checked' if row.get('has_box') else ''}> بالكرتون</label><label><input type="checkbox" name="has_warranty" {'checked' if row.get('has_warranty') else ''}> عليه ضمان</label></div>
+        <button class="btn-primary" type="submit" {'disabled' if pending else ''}>إرسال طلب التعديل للإدارة</button><span id="usedEditRequestStatus" role="status"></span>
+      </form></details></section>'''
+    script=f'''<script>(()=>{{const f=document.getElementById('usedEditRequestForm');if(!f)return;f.onsubmit=async ev=>{{ev.preventDefault();const b=f.querySelector('button'),out=document.getElementById('usedEditRequestStatus');if(b.disabled)return;const d=new FormData(f);for(const k of ['negotiable','has_box','has_warranty','remove_photos'])if(f.querySelector('[name="'+k+'"]')?.checked)d.set(k,'1');b.disabled=true;out.textContent='جاري إرسال طلبك...';try{{const r=await fetch('/api/v63/used/{int(listing_id)}/edit-request',{{method:'POST',body:d}});const x=await r.json();if(!r.ok||!x.ok)throw Error(x.error||'تعذر إرسال الطلب');out.textContent='✓ وصل طلب التعديل للإدارة';setTimeout(()=>location.reload(),650)}}catch(e){{out.textContent=e.message;b.disabled=false}}}}}})();</script>'''
+    return block+script
 
 
 def used_controls(listing_id, user, owner, row):
@@ -1060,3 +1114,13 @@ def used_report_control(listing_id, user, owner, row):
         <span id="usedReportResult" role="status"></span></details></div>'''
     script = '''<script>(()=>{const b=document.getElementById('usedReportBtn');if(!b)return;b.onclick=async()=>{const msg=document.getElementById('usedReportResult'),reason=document.getElementById('usedReportReason').value.trim();if(!reason){msg.textContent='اكتب سبب البلاغ أولاً.';return}b.disabled=true;try{const r=await fetch('/api/used/LISTING/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reason})});const d=await r.json();if(!r.ok)throw Error(d.error||'تعذر إرسال البلاغ');msg.textContent='وصل البلاغ للإدارة، شكراً لتنبيهنا.'}catch(e){msg.textContent=e.message}finally{b.disabled=false}}})();</script>'''.replace('LISTING',str(int(listing_id)))
     return block+script
+
+
+seeda_ui.CSS += r"""
+<style id="seeda-v63-admin-support-edit">
+.admin-edit-photo-preview{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.admin-edit-photo-preview img{width:54px;height:54px;object-fit:cover;border-radius:8px;border:1px solid var(--border-color)}.admin-user-actions{display:flex;gap:5px;flex-wrap:wrap}.admin-user-actions>*{font-size:.72rem!important;padding:6px 8px!important}
+.support-chat-page{max-width:980px;margin:12px auto 36px}.support-chat-box{background:var(--bg-card);border:1px solid var(--border-color);border-radius:20px;overflow:hidden;box-shadow:var(--shadow-card)}.support-chat-box .wa-chat-log{height:min(62vh,620px);min-height:300px}.support-chat-box .wa-chat-compose{border-top:1px solid var(--border-color)}
+.used-edit-request-card{margin-top:18px;padding:15px;border:1px solid var(--border-color);border-radius:16px;background:var(--bg-card)}.used-edit-request-card summary{cursor:pointer;font-weight:900;color:var(--bh-red-bright)}.used-edit-request-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:14px}.used-edit-request-form label{font-size:.8rem;font-weight:800}.used-edit-request-form input:not([type=checkbox]),.used-edit-request-form textarea,.used-edit-request-form select{width:100%;min-width:0;padding:9px 11px;border:1px solid var(--border-color);border-radius:10px;background:var(--bg-input);color:var(--text-primary);font:inherit}.used-edit-request-form textarea,.used-edit-request-form label:has(+textarea),.used-edit-request-form button,.used-edit-request-form span,.used-edit-checks{grid-column:1/-1}.used-edit-checks{display:flex;gap:14px;flex-wrap:wrap}.used-edit-checks label{display:flex;gap:6px;align-items:center}.edit-request-status{padding:9px 12px;border-radius:10px;font-size:.82rem;font-weight:800}.edit-request-status.pending{background:#f59e0b18;color:#f59e0b}.edit-request-status.approved{background:#10b98118;color:#10b981}.edit-request-status.rejected{background:#ef444418;color:#ef4444}
+@media(max-width:640px){.used-edit-request-form{grid-template-columns:1fr}.used-edit-request-form>*{grid-column:1!important}.support-chat-page{margin-inline:0}.support-chat-box .wa-chat-log{height:58vh}}
+</style>
+"""

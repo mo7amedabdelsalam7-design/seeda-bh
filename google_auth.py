@@ -253,7 +253,7 @@ def register_local_user(name: str, email: str, password: str) -> tuple[bool, str
 
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT id, password_hash FROM users WHERE email = ?", (clean_email,))
+    cur.execute("SELECT id, password_hash, COALESCE(is_banned,0) AS is_banned, ban_reason FROM users WHERE email = ?", (clean_email,))
     existing = cur.fetchone()
     if existing:
         conn.close()
@@ -295,6 +295,9 @@ def authenticate_local_user(email: str, password: str) -> tuple[bool, str, int |
 
     if not verify_password(password, user_row["password_hash"]):
         return False, "البريد الإلكتروني أو كلمة المرور غير صحيحة.", None
+    if int(user_row.get('is_banned') or 0):
+        reason = str(user_row.get('ban_reason') or '').strip()
+        return False, "هذا الحساب موقوف من إدارة صيدة." + (" السبب: " + reason if reason else " تواصل مع الإدارة عبر الدعم."), None
 
     return True, "تم تسجيل الدخول بنجاح!", user_row["id"]
 
@@ -305,9 +308,16 @@ def get_current_user(request: Request):
         return None
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT id, email, name, picture FROM users WHERE id = ?", (user_id,))
-    row = cur.fetchone()
+    try:
+        cur.execute("SELECT id, email, name, picture, COALESCE(is_banned,0) AS is_banned, ban_reason FROM users WHERE id = ?", (user_id,))
+        row = cur.fetchone()
+    except Exception:
+        cur.execute("SELECT id, email, name, picture FROM users WHERE id = ?", (user_id,))
+        row = cur.fetchone()
     conn.close()
+    if row and int(row.get('is_banned') or 0):
+        request.session.clear()
+        return None
     return row
 
 
@@ -401,6 +411,16 @@ def setup_google_auth(app: FastAPI):
             return RedirectResponse(url="/?auth_error=missing_sub", status_code=302)
 
         user_id = upsert_user(google_id, email, name, picture)
+        check_conn = get_db()
+        check_cur = check_conn.cursor()
+        try:
+            check_cur.execute("SELECT COALESCE(is_banned,0) AS is_banned FROM users WHERE id=?", (user_id,))
+            banned_row = check_cur.fetchone()
+        except Exception:
+            banned_row = None
+        check_conn.close()
+        if banned_row and int(banned_row.get('is_banned') or 0):
+            return RedirectResponse(url="/login?error=account_banned", status_code=302)
         request.session["user_id"] = user_id
 
         next_url = request.session.pop("next_url", "/")
