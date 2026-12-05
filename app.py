@@ -3634,8 +3634,8 @@ def get_user_saved_keys(user_id: Optional[int]) -> list[str]:
 def build_header_auth_html(user: Optional[dict]) -> str:
     if not user:
         return '''
-        <a href="/login/google" class="btn-primary">دخول بقوقل</a>
-        <a href="/login" class="btn-outline">دخول</a>
+        <a href="/login/google" class="btn-primary nav-action-btn" aria-label="دخول بقوقل" title="دخول بقوقل"><span class="nav-action-icon">🔐</span><span class="nav-action-label">دخول بقوقل</span></a>
+        <a href="/login" class="btn-outline nav-action-btn" aria-label="دخول" title="دخول"><span class="nav-action-icon">👤</span><span class="nav-action-label">دخول</span></a>
         '''
     safe_name = html.escape(user.get("name") or "هلا فيك")
     avatar = ""
@@ -3648,12 +3648,12 @@ def build_header_auth_html(user: Optional[dict]) -> str:
         if avatar else '<span class="nav-user-avatar nav-user-avatar-fallback">👤</span>'
     )
     return f'''
-        <a href="/used/new" class="btn-primary">＋ بيع مستعمل</a>
-        <a href="/my-used" class="btn-outline">📦 إعلاناتي</a>
-        <a href="/messages" class="btn-outline">💬 محادثاتي</a>
-        <a href="/wishlist" class="btn-outline">⭐ المفضلة</a>
-        <a class="nav-user-chip" href="/profile" title="ملفي الشخصي">{avatar_html}<span>{safe_name}</span></a>
-        <a href="/logout" class="btn-outline">خروج</a>
+        <a href="/used/new" class="btn-primary nav-action-btn" aria-label="بيع مستعمل" title="بيع مستعمل"><span class="nav-action-icon">＋</span><span class="nav-action-label">بيع مستعمل</span></a>
+        <a href="/my-used" class="btn-outline nav-action-btn" aria-label="إعلاناتي" title="إعلاناتي"><span class="nav-action-icon">📦</span><span class="nav-action-label">إعلاناتي</span></a>
+        <a href="/messages" class="btn-outline nav-action-btn" aria-label="محادثاتي" title="محادثاتي"><span class="nav-action-icon">💬</span><span class="nav-action-label">محادثاتي</span></a>
+        <a href="/wishlist" class="btn-outline nav-action-btn" aria-label="المفضلة" title="المفضلة"><span class="nav-action-icon">⭐</span><span class="nav-action-label">المفضلة</span></a>
+        <a class="nav-user-chip" href="/profile" title="ملفي الشخصي" aria-label="ملفي الشخصي">{avatar_html}<span>{safe_name}</span></a>
+        <a href="/logout" class="btn-outline nav-action-btn" aria-label="خروج" title="خروج"><span class="nav-action-icon">↪</span><span class="nav-action-label">خروج</span></a>
     '''
 
 
@@ -4036,6 +4036,29 @@ def serve_logo():
     return Response(status_code=404)
 
 
+def normalize_search_text(value: Any) -> str:
+    """Normalize Arabic/English search input without requiring exact spelling."""
+    text = str(value or "").strip().lower()
+    text = text.translate(str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",
+        "ؤ": "و", "ئ": "ي", "ى": "ي", "ة": "ه", "ـ": "",
+    }))
+    text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
+    text = re.sub(r"[^\w\u0600-\u06ff]+", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _sql_normalized_search_expression(expression: str) -> str:
+    """SQLite/PostgreSQL-compatible Arabic normalization for catalog search."""
+    replacements = [("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ٱ", "ا"),
+                    ("ؤ", "و"), ("ئ", "ي"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")]
+    for source, target in replacements:
+        expression = f"REPLACE({expression}, '{source}', '{target}')"
+    for mark in "ًٌٍَُِّْٰ":
+        expression = f"REPLACE({expression}, '{mark}', '')"
+    return f"LOWER({expression})"
+
+
 def _store_where_clause(store: str) -> tuple[str, list[Any]]:
     st_clean = (store or "").strip().lower()
     if not st_clean:
@@ -4161,8 +4184,32 @@ def api_products(
     params: list[Any] = []
 
     if q.strip():
-        where.append(f"(name {like_op} ? OR sku {like_op} ?)")
-        params.extend([f"%{q.strip()}%", f"%{q.strip()}%"])
+        normalized_q = normalize_search_text(q)
+        search_terms = [term for term in re.findall(r"[\w]+", normalized_q, flags=re.UNICODE) if term]
+        if search_terms:
+            searchable = _sql_normalized_search_expression(
+                "COALESCE(name, '') || ' ' || COALESCE(sku, '') || ' ' || "
+                "COALESCE(category, '') || ' ' || COALESCE(store, '')"
+            )
+            term_clauses = []
+            for term in search_terms[:8]:
+                escaped = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                term_clauses.append(f"{searchable} LIKE ? ESCAPE '!'")
+                params.append(f"%{escaped}%")
+
+            # Match Arabic store display names as well as their internal keys.
+            matched_store_keys = []
+            for store_key, meta in STORE_META.items():
+                store_text = normalize_search_text(
+                    f"{meta.get('label', '')} {meta.get('badge', '')} {store_key}"
+                )
+                if any(term in store_text for term in search_terms[:8]):
+                    matched_store_keys.append(store_key)
+            if matched_store_keys:
+                placeholders = ",".join("?" for _ in matched_store_keys)
+                term_clauses.append(f"LOWER(TRIM(COALESCE(store, ''))) IN ({placeholders})")
+                params.extend(matched_store_keys)
+            where.append("(" + " OR ".join(term_clauses) + ")")
     if category.strip():
         where.append("category = ?")
         params.append(category.strip())
@@ -6139,8 +6186,8 @@ def render_layout(
 
     <div id="seedaToast" class="toast-bar"></div>
 
-    <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="float-tg">
-        ✈️ قناة صيدة على تيليجرام
+    <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="float-tg" aria-label="قناة صيدة على تيليجرام" title="قناة صيدة على تيليجرام">
+        <span class="float-tg-icon">✈️</span><span class="float-tg-label">قناة صيدة</span><span class="float-tg-short">تيليجرام</span>
     </a>
 
     <div class="modal-backdrop" id="historyModal" onclick="if(event.target===this) closeHistoryModal()">
@@ -6366,17 +6413,17 @@ def render_layout(
 
         function extractPromoFromTitle(rawName) {{
             const name = String(rawName || '').trim();
-            const splitMatch = name.match(/^(.*?)\s*\|\s*🎁\s*(.+)$/);
+            const splitMatch = name.match(/^(.*?)\\s*\\|\\s*🎁\\s*(.+)$/);
             if (splitMatch) return {{ cleanTitle: splitMatch[1].trim(), promoText: splitMatch[2].trim() }};
             const normName = normalizeArabicDigitsJs(name);
             const inlinePatterns = [
-                /(اشتري?\s*\d+\s*\+\s*\d+\s*(?:مجان[اًا]?|free)?)/i,
-                /(\d+\s*\+\s*\d+\s*(?:مجان[اًا]?|free)?)/i,
-                /(اختر\s*أي\s*\d+[^|،]{{2,32}})/i,
-                /(اشترِ?\s*\d+[^|،]{{2,32}})/i,
-                /(هدية\s*مجان[اًا]?[^|،]{{0,22}})/i,
-                /(كاش\s*باك[^|،]{{0,22}})/i,
-                /(شحن\s*مجان[اًا]?[^|،]{{0,18}})/i
+                /(اشتري?\\s*\\d+\\s*\\+\\s*\\d+\\s*(?:مجان[اًا]?|free)?)/i,
+                /(\\d+\\s*\\+\\s*\\d+\\s*(?:مجان[اًا]?|free)?)/i,
+                /(اختر\\s*أي\\s*\\d+[^|،]{{2,32}})/i,
+                /(اشترِ?\\s*\\d+[^|،]{{2,32}})/i,
+                /(هدية\\s*مجان[اًا]?[^|،]{{0,22}})/i,
+                /(كاش\\s*باك[^|،]{{0,22}})/i,
+                /(شحن\\s*مجان[اًا]?[^|،]{{0,18}})/i
             ];
             for (const pat of inlinePatterns) {{
                 const m = normName.match(pat);
@@ -6401,7 +6448,7 @@ def render_layout(
 
             const rawImg = String(p.image_url || '').trim();
             const isLocalImg = rawImg.startsWith('/static/') && !isBannedBannerUrl(rawImg);
-            const isHttpImg = /^https?:\/\//i.test(rawImg) && !isBannedBannerUrl(rawImg);
+            const isHttpImg = /^https?:\\/\\//i.test(rawImg) && !isBannedBannerUrl(rawImg);
 
             const localSrc = isLocalImg ? rawImg : '';
             const originImg = isHttpImg ? rawImg : '';
@@ -6432,16 +6479,20 @@ def render_layout(
                 JSON.stringify(p.affiliate_url || p.product_url || '')
             ].join(',').replace(/"/g, '&quot;');
 
+            const detailUrl = `/product/${{encodeURIComponent(String(p.sku || ''))}}`;
+            const offerUrl = p.affiliate_url || p.product_url || '#';
             return `
                 <article class="deal-card">
                     <div class="deal-thumb">
                         <div class="badges-top-right">${{discHtml}}${{promoHtml}}${{realHtml}}${{oosHtml}}</div>
                         <span class="badge-store">${{escapeHtml(storeLabel)}}</span>
-                        <img src="${{escapeHtml(primaryImg)}}" data-proxy="${{escapeHtml(proxyImg)}}" data-origin="${{escapeHtml(originImg)}}" data-store-logo="${{escapeHtml(storeLogo)}}" data-img-step="${{initialStep}}" alt="${{escapeHtml(displayName)}}" loading="lazy" onerror="handleProductImageError(this)" />
+                        <a class="product-image-link" href="${{detailUrl}}" aria-label="تفاصيل ${{escapeHtml(displayName)}}">
+                            <img src="${{escapeHtml(primaryImg)}}" data-proxy="${{escapeHtml(proxyImg)}}" data-origin="${{escapeHtml(originImg)}}" data-store-logo="${{escapeHtml(storeLogo)}}" data-img-step="${{initialStep}}" alt="${{escapeHtml(displayName)}}" loading="lazy" onerror="handleProductImageError(this)" />
+                        </a>
                     </div>
                     <div class="deal-body">
                         <div class="deal-cat">${{escapeHtml(p.category || 'عام')}} • ${{escapeHtml(p.updated_ago || '')}}</div>
-                        <h3 class="deal-title" title="${{escapeHtml(p.name)}}">${{escapeHtml(displayName)}}</h3>
+                        <h3 class="deal-title" title="${{escapeHtml(p.name)}}"><a href="${{detailUrl}}">${{escapeHtml(displayName)}}</a></h3>
                         <div class="price-row">
                             <span class="price-now">${{currStr}} BHD</span>
                             ${{oldHtml}}
@@ -6452,10 +6503,9 @@ def render_layout(
                             <span>المتوسط: <b>${{avgStr}} ${{unitSuffix}}</b></span>
                         </div>
                         <div class="card-actions">
-                            <a href="${{escapeHtml(p.affiliate_url)}}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" data-save="${{escapeHtml(savePayload)}}" onclick="toggleSaveDeal(this, JSON.parse(this.dataset.save))" title="احفظه في المفضلة">${{isSaved ? '⭐' : '☆'}}</button>
-                            <button type="button" class="btn-hist" onclick="openHistoryModal('${{escapeHtml(p.sku)}}')" title="تاريخ السعر">📊</button>
-                            <button type="button" class="btn-hist" onclick='shareDeal(${{shareArgs}})' title="مشاركة العرض">📤</button>
+                            <a href="${{escapeHtml(offerUrl)}}" target="_blank" rel="noopener" class="btn-buy" aria-label="روح للعرض"><span class="btn-buy-full">روح للعرض</span><span class="btn-buy-short">عرض</span> ↗</a>
+                            <button type="button" class="btn-hist btn-save ${{isSaved ? 'saved' : ''}}" data-save="${{escapeHtml(savePayload)}}" onclick="toggleSaveDeal(this, JSON.parse(this.dataset.save))" title="احفظه في المفضلة" aria-label="المفضلة">${{isSaved ? '⭐' : '☆'}}</button>
+                            <button type="button" class="btn-hist" onclick='shareDeal(${{shareArgs}})' title="مشاركة العرض" aria-label="مشاركة العرض">📤</button>
                         </div>
                     </div>
                 </article>
@@ -7532,17 +7582,15 @@ def page_used_detail(listing_id: int, request: Request):
         <a href="/used" class="btn-outline">← رجوع لسوق المستعمل</a>
     </div>
     {sold_banner}
-    <div class="hero-box" style="grid-template-columns: 1fr 1.15fr; align-items:start;">
-        <div>
-            <div style="background:var(--bg-input); border-radius:18px; padding:12px; display:flex; align-items:center; justify-content:center; min-height:290px; border:1px solid var(--border-color);">
-                <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" style="max-width:100%; max-height:340px; object-fit:contain; border-radius:12px;" onerror="this.src='/favicon.svg'" />
+    <section class="used-detail-layout">
+        <div class="used-detail-gallery">
+            <div class="used-detail-main-image">
+                <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" onerror="this.src='/favicon.svg'" />
             </div>
-            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
-                {thumbs_html}
-            </div>
+            <div class="used-detail-thumbnails">{thumbs_html}</div>
         </div>
 
-        <div>
+        <div class="used-detail-info">
             <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
                 <span class="badge-used">{html.escape(cond_lbl)}</span>
                 <span class="badge-real">📍 {html.escape(str(row.get("area") or ""))}</span>
@@ -7570,7 +7618,7 @@ def page_used_detail(listing_id: int, request: Request):
 
             {sf.used_controls(listing_id, user, is_owner, row)}
         </div>
-    </div>
+    </section>
     {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
     {sf.used_report_control(listing_id, user, is_owner, row)}
     """
@@ -7636,30 +7684,37 @@ def page_wishlist(request: Request):
                 return;
             }
 
-            grid.innerHTML = data.items.map(item => `
-                <article class="wishlist-card">
-                    <div class="wishlist-product-media">
-                        <img class="wishlist-product-image" src="${escapeHtml(item.image_url || '/favicon.svg')}" alt="${escapeHtml(item.title || 'صورة المنتج')}" loading="lazy" onerror="this.onerror=null;this.src='/favicon.svg'">
-                        <span class="wishlist-star-decoration">✦</span>
-                    </div>
-                    <div class="wishlist-product-content">
-                        <div class="wishlist-top-row">
-                            <span class="wishlist-badge">⭐ محفوظ في المفضلة</span>
-                            <span style="font-size:0.75rem; color:var(--text-secondary);">${escapeHtml(item.saved_ago || '')}</span>
+            grid.innerHTML = data.items.map(item => {
+                const storeKey = item.live_store || 'noon_bh';
+                const storeLabel = getStoreLabel(storeKey);
+                const priceText = item.live_price != null ? `${fmtPrice(item.live_price, storeKey)} BHD` : (item.price || '');
+                const detailUrl = `/product/${encodeURIComponent(String(item.deal_key || ''))}`;
+                const shareTitle = escapeHtml(item.title || 'منتج محفوظ');
+                const sharePrice = escapeHtml(String(priceText).replace(/\\s*BHD$/i, ''));
+                const shareStore = escapeHtml(storeLabel);
+                const shareUrl = escapeHtml(item.url || '');
+                return `
+                    <article class="deal-card wishlist-match-card">
+                        <div class="deal-thumb">
+                            <span class="badge-store">${escapeHtml(storeLabel)}</span>
+                            <a class="product-image-link" href="${detailUrl}" aria-label="تفاصيل ${shareTitle}">
+                                <img src="${escapeHtml(item.image_url || '/favicon.svg')}" alt="${shareTitle}" loading="lazy" onerror="this.onerror=null;this.src='/favicon.svg'">
+                            </a>
+                            <span class="wishlist-star-decoration">⭐</span>
                         </div>
-                        <h3 class="deal-title" title="${escapeHtml(item.title || '')}">${escapeHtml(item.title || 'منتج محفوظ')}</h3>
-                    </div>
-                    <div style="display:flex; flex-direction:column; gap:12px;">
-                        <div class="price-row" style="background:var(--bg-input); padding:10px 12px; border-radius:12px; border:1px solid var(--border-color);">
-                            <span class="price-now">${escapeHtml(item.live_price != null ? Number(item.live_price).toFixed(3) + ' BHD' : item.price || '')}</span>
+                        <div class="deal-body">
+                            <div class="deal-cat">محفوظ في المفضلة • ${escapeHtml(item.saved_ago || '')}</div>
+                            <h3 class="deal-title" title="${shareTitle}"><a href="${detailUrl}">${shareTitle}</a></h3>
+                            <div class="price-row"><span class="price-now">${escapeHtml(priceText)}</span></div>
+                            <div class="card-actions">
+                                <a href="${escapeHtml(item.url || '#')}" target="_blank" rel="noopener" class="btn-buy" aria-label="روح للعرض"><span class="btn-buy-full">روح للعرض</span><span class="btn-buy-short">عرض</span> ↗</a>
+                                <button type="button" class="btn-hist btn-save saved" data-key="${escapeHtml(String(item.deal_key))}" onclick="removeFromWishlist(this.dataset.key, this)" title="إزالة من المفضلة" aria-label="إزالة من المفضلة">⭐</button>
+                                <button type="button" class="btn-hist" data-title="${shareTitle}" data-price="${sharePrice}" data-store="${shareStore}" data-url="${shareUrl}" onclick="shareDeal(this.dataset.title,this.dataset.price,this.dataset.store,this.dataset.url)" title="مشاركة العرض" aria-label="مشاركة العرض">📤</button>
+                            </div>
                         </div>
-                        <div class="card-actions" style="grid-template-columns: 1fr auto;">
-                            <a href="${escapeHtml(item.url || '#')}" target="_blank" rel="noopener" class="btn-buy">روح للعرض ↗</a>
-                            <button type="button" class="btn-hist btn-save saved" data-key="${escapeHtml(String(item.deal_key))}" onclick="removeFromWishlist(this.dataset.key, this)">إزالة</button>
-                        </div>
-                    </div>
-                </article>
-            `).join('');
+                    </article>
+                `;
+            }).join('');
         }
 
         async function removeFromWishlist(dealKey, btn) {
@@ -7746,14 +7801,25 @@ def page_categories(request: Request):
             `).join('');
         }
 
+        function normalizeDirectoryText(value) {
+            return String(value || '').toLowerCase()
+                .replace(/[أإآٱ]/g, 'ا').replace(/[ؤ]/g, 'و').replace(/[ئ]/g, 'ي')
+                .replace(/[ى]/g, 'ي').replace(/[ة]/g, 'ه').replace(/[ـ]/g, '')
+                .replace(/[\u064b-\u065f\u0670]/g, '')
+                .replace(/[^\\w\u0600-\u06ff]+/g, ' ').trim().replace(/\\s+/g, ' ');
+        }
+
         document.getElementById('catSearchInput').addEventListener('input', function() {
-            const q = this.value.trim().toLowerCase();
-            if (!q) return renderCategories(allCategories);
-            renderCategories(allCategories.filter(c => String(c.name || '').toLowerCase().includes(q)));
+            const tokens = normalizeDirectoryText(this.value).split(' ').filter(Boolean);
+            if (!tokens.length) return renderCategories(allCategories);
+            renderCategories(allCategories.filter(c => {
+                const haystack = normalizeDirectoryText(c.name || '');
+                return tokens.some(token => haystack.includes(token));
+            }));
         });
 
         async function loadCats() {
-            const res = await fetch('/api/summary');
+            const res = await fetch('/api/summary?include_oos=1', {cache:'no-store'});
             const data = await res.json();
             allCategories = data.categories || [];
             renderCategories(allCategories);
@@ -7860,13 +7926,18 @@ def page_stores(request: Request):
     """
     script = """
     <script>
+        function normalizeStoreSearch(value) {
+            return String(value || '').toLowerCase().replace(/[أإآٱ]/g, 'ا').replace(/[ؤ]/g, 'و')
+                .replace(/[ئ]/g, 'ي').replace(/[ى]/g, 'ي').replace(/[ة]/g, 'ه').replace(/[ـ]/g, '')
+                .replace(/[\u064b-\u065f\u0670]/g, '').replace(/[^\\w\u0600-\u06ff]+/g, ' ').trim();
+        }
         document.getElementById('storeSearchInput').addEventListener('input', function() {
-            const q = this.value.trim().toLowerCase();
+            const tokens = normalizeStoreSearch(this.value).split(/\\s+/).filter(Boolean);
             const storeCards = Array.from(document.querySelectorAll('#allStoresGrid .store-card'));
             let visible = 0;
             storeCards.forEach(card => {
-                const hay = card.getAttribute('data-store-search') || '';
-                const show = !q || hay.includes(q);
+                const hay = normalizeStoreSearch(card.getAttribute('data-store-search') || '');
+                const show = !tokens.length || tokens.some(token => hay.includes(token));
                 card.style.display = show ? '' : 'none';
                 if (show) visible++;
             });

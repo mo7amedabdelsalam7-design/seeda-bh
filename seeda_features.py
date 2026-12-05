@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '5.0'
+RELEASE = '6.1'
 
 
 def e(value):
@@ -306,7 +306,7 @@ ASSISTANT_ALIASES = {
 
 
 def assistant_normalize(value):
-    value = str(value).lower().translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫أإآىة','01234567890123456789.ااايه'))
+    value = str(value).lower().translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫أإآٱؤئءىة','01234567890123456789.ااااويءيه'))
     return re.sub(r'[\u064b-\u065f\u0670ـ]','',value)
 
 
@@ -709,16 +709,61 @@ def install(app, module):
             sql(conn,cur,'SELECT * FROM products WHERE sku=?',(sku,)); r=cur.fetchone()
             if not r: return HTMLResponse('ما حصلنا المنتج',404)
             sql(conn,cur,'SELECT price,recorded_at FROM price_history WHERE sku=? ORDER BY recorded_at DESC LIMIT 90',(sku,)); h=cur.fetchall()[::-1]
-        analysis=score_history([x['price'] for x in h],r.get('current_price'))
-        title=str(r['name']); url=safe_url(r.get('product_url')); img=safe_url(r.get('image_url')) or '/favicon.svg'
-        score='بيانات غير كافية' if analysis['score'] is None else f'{analysis["score"]}/100 — {analysis["label"]}'
-        lines=[[e(time.strftime('%Y-%m-%d %H:%M',time.gmtime(float(x['recorded_at'])))),f'{float(x["price"]):.3f} BHD'] for x in h[-30:][::-1]]
-        body=f'''<section class="hero-box"><div><h1>{e(title)}</h1><p>{e(A.STORE_META.get(r.get('store'),{}).get('label',r.get('store')))}</p><h2>{float(r['current_price']):.3f} BHD</h2><p>آخر قراءة: {e(A.format_time_ago(r.get('updated_at')))}</p><p>مؤشر الصيدة: {e(score)}</p><p>يعتمد على القراءات التاريخية وليس ضماناً للسعر الحالي.</p>{f'<a class="btn-primary" href="{e(url)}" rel="noopener" target="_blank">فتح المنتج</a>' if url else ''}<a class="btn-outline" href="/targets?url={quote(url,safe='')}">راقب السعر</a></div><img src="{e(img)}" alt="{e(title)}" style="max-height:280px;max-width:100%;object-fit:contain"></section><section class="hero-showcase"><h2>تاريخ الأسعار (UTC)</h2>{table(['التاريخ','السعر'],lines)}</section>'''
-        markup=A.render_layout(title,'product',body,user=A.get_current_user(request))
+        user=A.get_current_user(request)
+        store_key=str(r.get('store') or 'noon_bh')
+        store_label=A.STORE_META.get(store_key,{}).get('label',store_key)
+        title=str(r.get('name') or 'تفاصيل المنتج')
+        url=safe_url(r.get('product_url'))
+        offer_url=A.apply_affiliate(url) if url else ''
+        raw_image=str(r.get('image_url') or '').strip()
+        image=safe_url(raw_image) or (raw_image if raw_image.startswith(('/static/','/uploads/')) else '')
+        if not image:
+            image=A.resolve_local_product_image(r.get('sku'),store_key) or '/favicon.svg'
+        current=float(r.get('current_price') or 0)
+        low=float(r.get('lowest_price') or current)
+        high=float(r.get('highest_price') or current)
+        average=float(r.get('avg_price') or current)
+        analysis=score_history([x.get('price') for x in h],current)
+        score='بيانات تاريخية غير كافية' if analysis['score'] is None else f"{analysis['score']}/100 — {analysis['label']}"
+        labels=[time.strftime('%d/%m %H:%M',time.localtime(float(x['recorded_at']))) for x in h]
+        values=[round(float(x['price']),3) for x in h]
+        history_json=json.dumps({'labels':labels,'values':values},ensure_ascii=False).replace('</','<\\/')
+        rows=[[e(time.strftime('%Y-%m-%d %H:%M',time.localtime(float(x['recorded_at'])))),f"{float(x['price']):.3f} BHD"] for x in h[-12:][::-1]]
+        is_saved=bool(user and sku in set(A.get_user_saved_keys(int(user['id']))))
+        save_payload=json.dumps({'deal_key':sku,'title':title,'price':f'{current:.3f} BHD','url':offer_url},ensure_ascii=False)
+        buy_html=f'<a class="btn-primary" href="{e(offer_url)}" rel="noopener noreferrer" target="_blank">🛍️ روح للمتجر</a>' if offer_url else ''
+        save_html=(f'<button type="button" class="btn-outline product-action-save {"saved" if is_saved else ""}" data-save="{e(save_payload)}" onclick="toggleSaveDeal(this,JSON.parse(this.dataset.save))" aria-label="المفضلة" title="احفظ في المفضلة">{"⭐ محفوظ" if is_saved else "☆ المفضلة"}</button>' if user else '<a class="btn-outline" href="/login/google?next='+quote('/product/'+sku,safe='')+'">☆ سجّل دخولك للحفظ</a>')
+        target_html=f'<a class="btn-outline" href="/targets?url={quote(url,safe="")}">🎯 راقب السعر</a>' if url else ''
+        actions_html=f'''<div class="seeda-product-actions">{buy_html}{save_html}{target_html}<button type="button" class="btn-outline" data-title="{e(title)}" data-price="{current:.3f}" data-store="{e(store_label)}" data-url="{e(offer_url)}" onclick="shareDeal(this.dataset.title,this.dataset.price,this.dataset.store,this.dataset.url)">📤 مشاركة</button></div>'''
+        chart_html='<div class="seeda-chart-empty">ما عندنا قراءات كافية لعرض الرسم البياني حتى الآن.</div>' if len(values)<2 else '<div class="seeda-product-chart"><canvas id="seedaProductHistoryChart" aria-label="رسم بياني لتاريخ أسعار المنتج"></canvas></div>'
+        body=f'''<section class="seeda-product-page">
+            <div class="seeda-product-top">
+                <div class="seeda-product-image-panel"><span class="seeda-product-store">{e(store_label)}</span><img src="{e(image)}" alt="{e(title)}" loading="eager" onerror="this.onerror=null;this.src='/favicon.svg'"></div>
+                <div class="seeda-product-info-panel">
+                    <div class="seeda-product-eyebrow">صيدة البحرين • تفاصيل المنتج</div>
+                    <h1>{e(title)}</h1>
+                    <p class="seeda-product-category">{e(r.get('category') or 'عام')} · آخر تحديث {e(A.format_time_ago(r.get('updated_at')))}</p>
+                    <div class="seeda-product-current-price">{current:.3f} <small>BHD</small></div>
+                    <div class="seeda-product-stats">
+                        <div><small>أقل سعر مسجل</small><strong>{low:.3f} BHD</strong></div>
+                        <div><small>متوسط السعر</small><strong>{average:.3f} BHD</strong></div>
+                        <div><small>أعلى سعر مسجل</small><strong>{high:.3f} BHD</strong></div>
+                    </div>
+                    <div class="seeda-product-verdict">📊 مؤشر صيدة: <strong>{e(score)}</strong><small>المؤشر يعتمد على القراءات المتاحة ولا يضمن السعر الحالي لدى المتجر.</small></div>
+                    {actions_html}
+                    {chart_html}
+                </div>
+            </div>
+            <section class="seeda-product-history-panel">
+                <div class="seeda-product-history-head"><div><span class="seeda-product-eyebrow">PRICE TRACKER</span><h2>سجل القراءات السعرية</h2></div><span class="tag-pill">{len(values)} قراءة</span></div>
+                {table(['التاريخ','السعر'],rows) if rows else '<p class="muted">لم تُسجّل قراءات سعرية بعد.</p>'}
+            </section>
+        </section>'''
+        script=f'''<script>(()=>{{const history={history_json};const canvas=document.getElementById('seedaProductHistoryChart');if(!canvas||!window.Chart||!history.labels.length)return;new Chart(canvas.getContext('2d'),{{type:'line',data:{{labels:history.labels,datasets:[{{label:'السعر بالدينار البحريني',data:history.values,borderColor:'#F43F68',backgroundColor:'rgba(244,63,104,.14)',fill:true,tension:.32,pointRadius:2.5,pointHoverRadius:6,borderWidth:3}}]}},options:{{responsive:true,maintainAspectRatio:false,interaction:{{intersect:false,mode:'index'}},plugins:{{legend:{{display:false}},tooltip:{{callbacks:{{label:c=>Number(c.raw).toFixed(3)+' BHD'}}}}}},scales:{{x:{{ticks:{{color:'var(--text-secondary)',maxTicksLimit:6}},grid:{{display:false}}}},y:{{ticks:{{color:'var(--text-secondary)',callback:v=>Number(v).toFixed(3)}},grid:{{color:'rgba(148,163,184,.12)'}}}}}}}}}});}})();</script>'''
+        markup=A.render_layout(title,'product',body,script,user=user)
         schema={'@context':'https://schema.org','@type':'Product','name':title,'sku':sku,'url':PUBLIC_BASE+'/product/'+quote(sku,safe='')}
-        if img.startswith('http'): schema['image']=img
-        # No unverified current offers in structured data.
-        ld=json.dumps(schema,ensure_ascii=False).replace('<','\\u003c')
+        if image.startswith('http'): schema['image']=image
+        ld=json.dumps(schema,ensure_ascii=False).replace('<', '\\u003c')
         head=f'<link rel="canonical" href="{e(schema["url"])}"><script type="application/ld+json">{ld}</script>'
         return HTMLResponse(markup.replace('</head>',head+'</head>',1))
 
@@ -740,7 +785,7 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js=r"""const CACHE='seeda-v50-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        js=r"""const CACHE='seeda-v61-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
         return Response(js+seeda_v5.PUSH_SW,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
@@ -958,7 +1003,24 @@ def install(app, module):
             <section class="admin-tab-panel" data-admin-panel="feedback" hidden><div class="admin-panel-heading"><h2>💬 آراء المستخدمين</h2><p>اقتراحات وملاحظات العملاء.</p></div>{feedback_html}</section>
             <section class="admin-tab-panel" data-admin-panel="services" hidden><div class="admin-panel-heading"><h2>⚙️ حالة الخدمات</h2><p>حالة وجود إعدادات التشغيل فقط، من دون عرض أي مفاتيح سرية.</p></div>{table(['الخدمة','الحالة'],service_rows)}<p class="admin-note">تعديل مفاتيح الخدمات يتم من إعدادات Render Environment، وليس من هذه الصفحة.</p></section>
         </section>'''
-        script='''<script>(()=>{const tabs=[...document.querySelectorAll('[data-admin-open]')],panels=[...document.querySelectorAll('[data-admin-panel]')];function open(name){tabs.forEach(x=>x.classList.toggle('active',x.dataset.adminOpen===name));panels.forEach(p=>{const active=p.dataset.adminPanel===name;p.hidden=!active;p.classList.toggle('active',active)})}tabs.forEach(b=>b.onclick=()=>open(b.dataset.adminOpen));if(new URLSearchParams(location.search).has('user_q'))open('users');document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST'});if(r.ok)location.reload();else b.disabled=false}catch{b.disabled=false}})})();</script>'''
+        script='''<script>(()=>{
+        const tabs=[...document.querySelectorAll('[data-admin-open]')],panels=[...document.querySelectorAll('[data-admin-panel]')];
+        function open(name){tabs.forEach(x=>x.classList.toggle('active',x.dataset.adminOpen===name));panels.forEach(p=>{const active=p.dataset.adminPanel===name;p.hidden=!active;p.classList.toggle('active',active)})}
+        tabs.forEach(b=>b.onclick=()=>open(b.dataset.adminOpen));if(new URLSearchParams(location.search).has('user_q'))open('users');
+        document.querySelectorAll('[data-admin-review-form]').forEach(form=>form.addEventListener('submit',async ev=>{
+            ev.preventDefault();const submitter=ev.submitter;const state=submitter&&submitter.value;let status=form.querySelector('.admin-action-status');
+            if(!state)return;if(!status){status=document.createElement('span');status.className='admin-action-status';status.setAttribute('role','status');form.append(status)}
+            const buttons=[...form.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);status.textContent='جارٍ حفظ القرار...';
+            const payload=new FormData(form);payload.set('state',state);
+            try{const response=await fetch(form.action,{method:'POST',body:payload,headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'},cache:'no-store'});let data={};try{data=await response.json()}catch{}
+                if(!response.ok||!data.ok)throw Error(data.error||'تعذر حفظ القرار');
+                status.textContent=state==='approved'?'✓ تم الاعتماد والنشر':'✓ تم الرفض';status.classList.add('is-success');
+                const row=form.closest('tr');if(row){row.classList.add('admin-row-reviewed');row.style.opacity='.55';row.style.transition='opacity .25s ease'}
+                buttons.forEach(b=>b.remove());const pending=document.querySelector('.admin-kpi strong');if(form.action.includes('/listing/')&&pending&&pending.textContent.trim()!=='0')pending.textContent=String(Math.max(0,Number(pending.textContent)-1));
+            }catch(error){status.textContent=error.message;buttons.forEach(b=>b.disabled=false)}
+        }));
+        document.querySelectorAll('[data-report]').forEach(b=>b.onclick=async()=>{b.disabled=true;try{let r=await fetch('/admin/reports/'+b.dataset.report+'/close',{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});if(r.ok)location.reload();else b.disabled=false}catch{b.disabled=false}});
+        })();</script>'''
         result=page(request,'لوحة الإدارة',body,'admin',script)
         result.headers['Cache-Control']='no-store'
         return result

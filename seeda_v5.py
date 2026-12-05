@@ -290,15 +290,15 @@ def admin_panel():
         logs = cursor.fetchall()
 
     verify_rows = [[e(row['user_id']), e(row['state']),
-        f'''<form method="post" action="/admin/v5/verify/{int(row['user_id'])}" class="admin-inline-actions">
-        <button name="state" value="approved" class="btn-outline">اعتماد</button>
-        <button name="state" value="rejected" class="btn-outline">رفض / إلغاء</button></form>'''] for row in verifications]
+        f'''<form method="post" action="/admin/v5/verify/{int(row['user_id'])}" class="admin-inline-actions" data-admin-review-form>
+        <button type="submit" name="state" value="approved" class="btn-outline">اعتماد</button>
+        <button type="submit" name="state" value="rejected" class="btn-outline">رفض / إلغاء</button></form>'''] for row in verifications]
     listing_rows = [[f'''<strong>#{int(row['id'])} {e(row['title'])}</strong>
         <p>{e(row['description'])}</p><p>{e(row['price'])} BHD · {e(row['area'])}</p>''',
-        f'''<form method="post" action="/admin/v5/listing/{int(row['id'])}" class="admin-inline-actions">
+        f'''<form method="post" action="/admin/v5/listing/{int(row['id'])}" class="admin-inline-actions" data-admin-review-form>
         <input name="note" maxlength="300" placeholder="سبب القرار">
-        <button name="state" value="approved" class="btn-outline">نشر</button>
-        <button name="state" value="rejected" class="btn-outline">رفض</button></form>'''] for row in pending]
+        <button type="submit" name="state" value="approved" class="btn-outline">نشر</button>
+        <button type="submit" name="state" value="rejected" class="btn-outline">رفض</button></form>'''] for row in pending]
     audit_rows = [[e(row['action']), e(row['subject']), e(SF.A.format_time_ago(row['created_at']))] for row in logs]
     return f'''<div class="admin-market-tools">
         <div class="admin-kpi-grid">
@@ -858,27 +858,56 @@ def install(app, sf):
 
 
 def install_admin(app,admin_ok):
+    def wants_json(request):
+        return request.headers.get('x-requested-with','').lower() == 'xmlhttprequest' or 'application/json' in request.headers.get('accept','').lower()
+
     @app.post('/admin/v5/verify/{user_id}')
     def verify(user_id:int,request:Request,state:str=Form(...)):
-        if not admin_ok(request) or not SF.same_origin(request) or state not in ('approved','rejected'):return err()
+        if not admin_ok(request) or not SF.same_origin(request) or state not in ('approved','rejected'):
+            return err('طلب غير مسموح',403)
         with SF.database() as (db,c):
-            execute(db,c,'UPDATE v5_verifications SET state=?,updated_at=? WHERE user_id=?',(state,time.time(),user_id))
-            if c.rowcount!=1:return err('الطلب غير موجود',404)
-            audit(db,c,'seller_'+state,user_id);db.commit()
-        return RedirectResponse('/admin',303)
-
+            suffix = ' FOR UPDATE' if getattr(db,'kind','') == 'pg' else ''
+            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?'+suffix,(user_id,))
+            current = c.fetchone()
+            if not current:
+                return err('طلب التوثيق غير موجود',404)
+            if current.get('state') == state:
+                return {'ok':True,'state':state,'already_reviewed':True} if wants_json(request) else RedirectResponse('/admin',303)
+            if current.get('state') != 'pending':
+                return err('تمت مراجعة طلب التوثيق مسبقاً',409)
+            execute(db,c,"UPDATE v5_verifications SET state=?,updated_at=? WHERE user_id=? AND state='pending'",(state,time.time(),user_id))
+            execute(db,c,'SELECT state FROM v5_verifications WHERE user_id=?',(user_id,))
+            verified = c.fetchone()
+            if not verified or verified.get('state') != state:
+                return err('لم يتم تأكيد حفظ القرار؛ حدّث الصفحة وحاول مرة أخرى',409)
+            audit(db,c,'seller_'+state,user_id)
+            db.commit()
+        return {'ok':True,'state':state} if wants_json(request) else RedirectResponse('/admin',303)
 
     @app.post('/admin/v5/listing/{listing_id}')
     def listing(listing_id:int,request:Request,state:str=Form(...),note:str=Form('')):
-        if not admin_ok(request) or not SF.same_origin(request) or state not in ('approved','rejected') or len(note)>300:return err()
+        if not admin_ok(request) or not SF.same_origin(request) or state not in ('approved','rejected') or len(note)>300:
+            return err('طلب غير مسموح أو بيانات غير صحيحة',403)
         with SF.database() as (db,c):
-            execute(db,c,"SELECT user_id FROM used_listings WHERE id=? AND status='pending'",(listing_id,));r=c.fetchone()
-            if not r:return err('الإعلان مو متاح للمراجعة',404)
+            suffix = ' FOR UPDATE' if getattr(db,'kind','') == 'pg' else ''
+            execute(db,c,'SELECT user_id,status,title FROM used_listings WHERE id=?'+suffix,(listing_id,))
+            row = c.fetchone()
+            if not row:
+                return err('الإعلان غير موجود',404)
+            if row.get('status') == state:
+                return {'ok':True,'state':state,'already_reviewed':True} if wants_json(request) else RedirectResponse('/admin',303)
+            if row.get('status') != 'pending':
+                return err('تمت مراجعة الإعلان مسبقاً',409)
             execute(db,c,"UPDATE used_listings SET status=?,admin_note=?,updated_at=? WHERE id=? AND status='pending'",(state,note,time.time(),listing_id))
-            if c.rowcount!=1:return err('تمت مراجعة الإعلان',409)
-            audit(db,c,'listing_'+state,listing_id);SF.notice(db,c,r['user_id'],'listing','تمت مراجعة إعلانك','تم النشر' if state=='approved' else 'تم رفض الإعلان: '+note,'/my-used');db.commit()
+            execute(db,c,'SELECT status FROM used_listings WHERE id=?',(listing_id,))
+            verified = c.fetchone()
+            if not verified or verified.get('status') != state:
+                return err('لم يتم تأكيد حفظ القرار؛ حدّث الصفحة وحاول مرة أخرى',409)
+            audit(db,c,'listing_'+state,listing_id)
+            SF.notice(db,c,row['user_id'],'listing','تمت مراجعة إعلانك','تم النشر' if state=='approved' else 'تم رفض الإعلان: '+note,'/my-used')
+            db.commit()
         SF.A._invalidate_summary_cache()
-        return RedirectResponse('/admin',303)
+        return {'ok':True,'state':state,'listing_id':listing_id} if wants_json(request) else RedirectResponse('/admin',303)
 
 
 # Actions use an exact catalog URL; prices, titles and keys are read server-side.
