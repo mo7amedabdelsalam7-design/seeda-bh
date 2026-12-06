@@ -556,6 +556,276 @@ def table(headers, rows):
     return '<div style="overflow:auto"><table style="width:100%;border-collapse:collapse;text-align:right"><thead><tr>'+''.join('<th style="padding:9px">'+e(h)+'</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr style="border-top:1px solid var(--border-color)">'+''.join('<td style="padding:9px">'+c+'</td>' for c in row)+'</tr>' for row in rows)+'</tbody></table></div>'
 
 
+
+def _admin_used_images(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        values = raw
+    else:
+        try:
+            values = json.loads(str(raw or '[]'))
+        except Exception:
+            values = []
+    if not isinstance(values, list):
+        return []
+    return [str(x) for x in values
+            if isinstance(x, str) and x.startswith('/static/uploads/used/') and len(x) <= 300]
+
+
+def _admin_image_strip(images, empty_label='لا توجد صور مرفقة'):
+    if images is None:
+        return '<p class="admin-note">الصور لم تتغير عن الإعلان الحالي.</p>'
+    valid = _admin_used_images(images)
+    if not valid:
+        return f'<p class="admin-note">{e(empty_label)}</p>'
+    return '<div class="admin-review-images">' + ''.join(
+        f'<a href="{e(url)}" target="_blank" rel="noopener" aria-label="فتح الصورة بالحجم الكامل"><img src="{e(url)}" alt="صورة الإعلان" loading="lazy" onerror="this.style.display=\'none\'"></a>'
+        for url in valid
+    ) + '</div>'
+
+
+def admin_used_market_panel():
+    # Admin review cards with full listing details and before/after comparisons.
+    with database() as (db, cur):
+        sql(db, cur, "SELECT COUNT(*) AS n FROM used_listings WHERE status='pending'")
+        pending_count = int(cur.fetchone()['n'] or 0)
+        sql(db, cur, "SELECT COUNT(*) AS n FROM v5_verifications WHERE state='pending'")
+        verify_count = int(cur.fetchone()['n'] or 0)
+        sql(db, cur, "SELECT COUNT(*) AS n FROM v63_listing_edits WHERE state='pending'")
+        edit_count = int(cur.fetchone()['n'] or 0)
+
+        sql(db, cur,
+            'SELECT l.id,l.user_id,l.title,l.description,l.category,l.condition,l.area,l.price,'
+            'l.negotiable,l.has_box,l.has_warranty,l.whatsapp,l.telegram,l.images_json,l.created_at,'
+            "COALESCE(u.name,l.seller_name,'مستخدم صيدة') AS account_name,"
+            "COALESCE(u.email,l.seller_email,'') AS account_email "
+            'FROM used_listings l LEFT JOIN users u ON u.id=l.user_id '
+            "WHERE l.status='pending' ORDER BY l.created_at DESC LIMIT 60")
+        listings = cur.fetchall()
+
+        sql(db, cur,
+            'SELECT v.user_id,v.state,v.requested_at,u.name,u.email,'
+            'p.display_name,p.bio,p.avatar_url,'
+            '(SELECT COUNT(*) FROM used_listings x WHERE x.user_id=v.user_id) AS listings_total,'
+            "(SELECT COUNT(*) FROM used_listings x WHERE x.user_id=v.user_id AND x.status='approved') AS listings_approved,"
+            "(SELECT COUNT(*) FROM used_listings x WHERE x.user_id=v.user_id AND x.status='pending') AS listings_pending,"
+            '(SELECT MAX(x.created_at) FROM used_listings x WHERE x.user_id=v.user_id) AS latest_listing_at '
+            'FROM v5_verifications v LEFT JOIN users u ON u.id=v.user_id '
+            'LEFT JOIN v5_profiles p ON p.user_id=v.user_id '
+            "WHERE v.state='pending' ORDER BY v.requested_at DESC LIMIT 60")
+        verifications = cur.fetchall()
+
+        sql(db, cur,
+            'SELECT e.id AS edit_id,e.listing_id,e.user_id,e.payload,e.created_at,'
+            'u.name AS account_name,u.email AS account_email,'
+            'l.title AS old_title,l.description AS old_description,l.category AS old_category,'
+            'l.condition AS old_condition,l.area AS old_area,l.price AS old_price,'
+            'l.negotiable AS old_negotiable,l.has_box AS old_has_box,l.has_warranty AS old_has_warranty,'
+            'l.whatsapp AS old_whatsapp,l.telegram AS old_telegram,l.images_json AS old_images_json '
+            'FROM v63_listing_edits e LEFT JOIN users u ON u.id=e.user_id '
+            'LEFT JOIN used_listings l ON l.id=e.listing_id '
+            "WHERE e.state='pending' ORDER BY e.created_at DESC LIMIT 60")
+        edits = cur.fetchall()
+
+        sql(db, cur, 'SELECT action,subject,created_at FROM v5_admin_audit ORDER BY created_at DESC LIMIT 30')
+        audit = cur.fetchall()
+
+    def when(value):
+        return e(A.format_time_ago(value)) if value else '—'
+
+    def yn(value):
+        return 'نعم' if bool(value) else 'لا'
+
+    def field(label, value):
+        val = e(value if value not in (None, '') else '—')
+        return f'<div class="admin-review-field"><small>{e(label)}</small><strong>{val}</strong></div>'
+
+    def review_form(action, kind):
+        if kind == 'listing':
+            return f'''<form method="post" action="{action}" class="admin-review-actions" data-admin-review-form>
+                <input name="note" maxlength="300" placeholder="سبب الرفض (اختياري)">
+                <button type="submit" name="state" value="approved" class="btn-primary">✓ اعتماد ونشر</button>
+                <button type="submit" name="state" value="rejected" class="btn-outline">رفض الإعلان</button>
+            </form>'''
+        if kind == 'verify':
+            return f'''<form method="post" action="{action}" class="admin-review-actions" data-admin-review-form>
+                <button type="submit" name="state" value="approved" class="btn-primary">✓ اعتماد التوثيق</button>
+                <button type="submit" name="state" value="rejected" class="btn-outline">رفض التوثيق</button>
+            </form>'''
+        return f'''<form method="post" action="{action}" class="admin-review-actions" data-admin-review-form>
+            <input name="note" maxlength="300" placeholder="سبب الرفض (اختياري)">
+            <button type="submit" name="state" value="approved" class="btn-primary">✓ اعتماد التعديلات</button>
+            <button type="submit" name="state" value="rejected" class="btn-outline">رفض التعديل</button>
+        </form>'''
+
+    listing_cards = []
+    for row in listings:
+        images = _admin_used_images(row.get('images_json'))
+        listing_id = int(row['id'])
+        cond = A.USED_CONDITIONS.get(str(row.get('condition') or ''), row.get('condition') or '—')
+        details = f'''<details class="admin-review-details">
+          <summary>👁️ عرض تفاصيل الإعلان والصور</summary>
+          <div class="admin-review-detail-body">
+            {_admin_image_strip(images)}
+            <div class="admin-review-fields">
+              {field('القسم',row.get('category'))}{field('الحالة',cond)}
+              {field('السعر بالدينار البحريني',f"{float(row.get('price') or 0):.3f} BHD")}
+              {field('المنطقة',row.get('area'))}{field('قابل للتفاوض',yn(row.get('negotiable')))}
+              {field('الكرتون الأصلي',yn(row.get('has_box')))}{field('ضمان ساري',yn(row.get('has_warranty')))}
+              {field('واتساب',row.get('whatsapp'))}{field('تيليجرام',row.get('telegram'))}
+              {field('اسم الحساب',row.get('account_name'))}{field('البريد الإلكتروني',row.get('account_email'))}
+            </div>
+            <div class="admin-review-description"><b>الوصف الكامل</b><p>{e(row.get('description') or '—')}</p></div>
+          </div>
+        </details>'''
+        listing_cards.append(f'''<article class="admin-review-card">
+          <div class="admin-review-card-head"><div><span class="admin-review-id">إعلان #{listing_id}</span>
+          <h4>{e(row.get('title') or 'إعلان بدون عنوان')}</h4>
+          <p>{e(row.get('account_name') or 'مستخدم صيدة')} · {e(row.get('account_email') or '')}</p></div>
+          <strong class="admin-review-price">{float(row.get('price') or 0):.3f} BHD</strong></div>
+          {details}<div class="admin-review-card-foot"><small>وصل {when(row.get('created_at'))}</small>
+          {review_form(f"/admin/v5/listing/{listing_id}",'listing')}</div>
+        </article>''')
+
+    verify_cards = []
+    for row in verifications:
+        uid = int(row['user_id'])
+        avatar = safe_url(row.get('avatar_url')) or (row.get('avatar_url') if str(row.get('avatar_url') or '').startswith('/static/') else '')
+        avatar_html = f'<img class="admin-review-avatar" src="{e(avatar)}" alt="" onerror="this.style.display=\'none\'">' if avatar else '<span class="admin-review-avatar-fallback">👤</span>'
+        details = f'''<details class="admin-review-details">
+          <summary>👤 عرض بيانات الحساب ونشاط البائع</summary>
+          <div class="admin-review-detail-body">
+            <div class="admin-review-profile">{avatar_html}<div><b>{e(row.get('display_name') or row.get('name') or 'مستخدم صيدة')}</b>
+            <small>{e(row.get('email') or '')} · رقم الحساب #{uid}</small></div></div>
+            <div class="admin-review-fields">
+              {field('الاسم في الحساب',row.get('name'))}{field('الاسم التجاري',row.get('display_name'))}
+              {field('إجمالي الإعلانات',row.get('listings_total') or 0)}
+              {field('الإعلانات المنشورة',row.get('listings_approved') or 0)}
+              {field('الإعلانات قيد المراجعة',row.get('listings_pending') or 0)}
+              {field('آخر إعلان',when(row.get('latest_listing_at')))}
+            </div>
+            <div class="admin-review-description"><b>نبذة البائع</b><p>{e(row.get('bio') or 'لا توجد نبذة في الملف الشخصي.')}</p></div>
+            <p class="admin-note">ملاحظة: سجل طلب التوثيق الحالي لا يحتوي على مستند هوية مرفق؛ المعروض هنا بيانات الحساب ونشاطه فقط.</p>
+            <a class="btn-outline" href="/seller/{uid}" target="_blank" rel="noopener">فتح ملف البائع</a>
+          </div>
+        </details>'''
+        verify_cards.append(f'''<article class="admin-review-card">
+          <div class="admin-review-card-head"><div><span class="admin-review-id">طلب توثيق #{uid}</span>
+          <h4>{e(row.get('display_name') or row.get('name') or 'مستخدم صيدة')}</h4>
+          <p>{e(row.get('email') or '')}</p></div><span class="admin-review-status">قيد المراجعة</span></div>
+          {details}<div class="admin-review-card-foot"><small>وصل {when(row.get('requested_at'))}</small>
+          {review_form(f"/admin/v5/verify/{uid}",'verify')}</div>
+        </article>''')
+
+    edit_cards = []
+    for row in edits:
+        try:
+            payload = json.loads(row.get('payload') or '{}')
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+        edit_id = str(row.get('edit_id') or '')
+        listing_id = int(row.get('listing_id') or 0)
+        old_fields = [
+            ('العنوان','old_title','title'),('الوصف','old_description','description'),
+            ('القسم','old_category','category'),('الحالة','old_condition','condition'),
+            ('المنطقة','old_area','area'),('السعر (BHD)','old_price','price'),
+            ('قابل للتفاوض','old_negotiable','negotiable'),('الكرتون','old_has_box','has_box'),
+            ('الضمان','old_has_warranty','has_warranty'),('واتساب','old_whatsapp','whatsapp'),
+            ('تيليجرام','old_telegram','telegram')
+        ]
+        comparison = []
+        for label, old_key, new_key in old_fields:
+            old_value = row.get(old_key)
+            new_value = payload.get(new_key, old_value)
+            if new_key in ('negotiable','has_box','has_warranty'):
+                old_value, new_value = yn(old_value), yn(new_value)
+            elif new_key == 'condition':
+                old_value = A.USED_CONDITIONS.get(str(old_value or ''), old_value)
+                new_value = A.USED_CONDITIONS.get(str(new_value or ''), new_value)
+            elif new_key == 'price':
+                old_value = f"{float(old_value or 0):.3f}"
+                new_value = f"{float(new_value or 0):.3f}"
+            comparison.append(f'<div class="admin-compare-row"><b>{e(label)}</b><span>{e(old_value if old_value not in (None,"") else "—")}</span><span>{e(new_value if new_value not in (None,"") else "—")}</span></div>')
+        old_images = _admin_used_images(row.get('old_images_json'))
+        new_images = payload.get('images') if isinstance(payload.get('images'), list) else None
+        images_before = _admin_image_strip(old_images)
+        images_after = _admin_image_strip(new_images, 'تم طلب حذف الصور الحالية' if new_images == [] else 'لا توجد صور جديدة')
+        details = f'''<details class="admin-review-details">
+          <summary>↔️ عرض المقارنة الكاملة قبل وبعد التعديل</summary>
+          <div class="admin-review-detail-body">
+            <div class="admin-compare-grid">
+              <section><h5>قبل التعديل</h5>{images_before}</section>
+              <section><h5>بعد التعديل</h5>{images_after}</section>
+            </div>
+            <div class="admin-compare-table"><div class="admin-compare-row admin-compare-head"><b>البيان</b><b>قبل</b><b>بعد</b></div>{''.join(comparison)}</div>
+          </div>
+        </details>'''
+        edit_cards.append(f'''<article class="admin-review-card">
+          <div class="admin-review-card-head"><div><span class="admin-review-id">طلب تعديل للإعلان #{listing_id}</span>
+          <h4>{e(row.get('old_title') or 'إعلان')}</h4>
+          <p>{e(row.get('account_name') or 'مستخدم صيدة')} · {e(row.get('account_email') or '')}</p></div></div>
+          {details}<div class="admin-review-card-foot"><small>وصل {when(row.get('created_at'))}</small>
+          {review_form(f"/admin/v63/listing-edit/{e(edit_id)}",'edit')}</div>
+        </article>''')
+
+    audit_rows = [[e(row.get('action')),e(row.get('subject')),when(row.get('created_at'))] for row in audit]
+    return f'''<style id="seeda-admin-market-review">
+.admin-market-review{{display:grid;gap:18px}}
+.admin-review-kpis{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:12px 0 18px}}
+.admin-review-kpis>div{{padding:13px;border:1px solid var(--border-color);border-radius:14px;background:var(--bg-card);display:grid;gap:4px}}
+.admin-review-kpis strong{{font-size:1.35rem;color:var(--bh-red-bright)}}.admin-review-kpis span{{font-size:.75rem;color:var(--text-secondary)}}
+.admin-review-section{{display:grid;gap:10px;margin:20px 0}}.admin-review-section>h3{{font-size:1rem;font-weight:900;margin:0}}
+.admin-review-card{{min-width:0;padding:14px;border:1px solid var(--border-color);border-radius:17px;background:var(--bg-card);box-shadow:var(--shadow-card);display:grid;gap:12px}}
+.admin-review-card-head{{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}}.admin-review-card-head>div{{min-width:0}}
+.admin-review-card-head h4{{font-size:.95rem;font-weight:900;overflow-wrap:anywhere;margin:4px 0}}.admin-review-card-head p{{font-size:.75rem;color:var(--text-secondary);overflow-wrap:anywhere}}
+.admin-review-id{{font-size:.7rem;color:var(--bh-red-bright);font-weight:900}}.admin-review-price{{white-space:nowrap;color:#2dd4a7;font-size:.95rem}}
+.admin-review-status{{font-size:.72rem;padding:6px 9px;border-radius:999px;background:#f59e0b22;color:#fbbf24;white-space:nowrap}}
+.admin-review-details summary{{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;list-style:none;padding:9px 13px;border:1px solid var(--border-color);border-radius:11px;background:var(--bg-input);font-size:.78rem;font-weight:900}}
+.admin-review-details summary::-webkit-details-marker{{display:none}}.admin-review-details[open] summary{{border-color:var(--bh-red-bright);margin-bottom:10px}}
+.admin-review-detail-body{{display:grid;gap:12px;padding:12px;border:1px solid var(--border-color);border-radius:13px;background:var(--bg-surface);min-width:0}}
+.admin-review-fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}}
+.admin-review-field{{padding:9px;border:1px solid var(--border-color);border-radius:10px;background:var(--bg-card);min-width:0}}
+.admin-review-field small{{display:block;color:var(--text-secondary);font-size:.68rem;margin-bottom:4px}}.admin-review-field strong{{display:block;font-size:.78rem;overflow-wrap:anywhere;white-space:pre-wrap}}
+.admin-review-description{{padding:10px;border:1px solid var(--border-color);border-radius:10px;background:var(--bg-card)}}.admin-review-description p{{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);font-size:.8rem;line-height:1.8;margin:6px 0 0}}
+.admin-review-images{{display:flex;gap:8px;flex-wrap:wrap}}.admin-review-images a{{display:block;width:104px;height:104px;border:1px solid var(--border-color);border-radius:11px;overflow:hidden;background:#fff}}.admin-review-images img{{width:100%;height:100%;object-fit:contain}}
+.admin-review-card-foot{{display:grid;gap:9px;border-top:1px solid var(--border-color);padding-top:10px}}.admin-review-card-foot>small{{font-size:.7rem;color:var(--text-secondary)}}
+.admin-review-actions{{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}}.admin-review-actions input{{flex:1 1 180px;min-width:0;width:100%;padding:9px;border:1px solid var(--border-color);border-radius:10px;background:var(--bg-input);color:var(--text-primary);font:inherit;font-size:.78rem}}
+.admin-review-actions button{{min-height:40px;white-space:normal;font-size:.76rem;padding:8px 11px}}
+.admin-review-profile{{display:flex;align-items:center;gap:10px}}.admin-review-profile>div{{display:grid;gap:3px;min-width:0}}.admin-review-profile small{{font-size:.72rem;color:var(--text-secondary);overflow-wrap:anywhere}}
+.admin-review-avatar,.admin-review-avatar-fallback{{width:52px;height:52px;flex:0 0 52px;border-radius:50%;object-fit:cover;border:1px solid var(--border-color);display:grid;place-items:center;background:var(--bg-input)}}
+.admin-compare-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}.admin-compare-grid>section{{min-width:0;padding:10px;border:1px solid var(--border-color);border-radius:12px;background:var(--bg-card)}}.admin-compare-grid h5{{font-weight:900;margin-bottom:8px}}
+.admin-compare-table{{display:grid;gap:0;border:1px solid var(--border-color);border-radius:11px;overflow:hidden}}
+.admin-compare-row{{display:grid;grid-template-columns:minmax(70px,.55fr) minmax(0,1fr) minmax(0,1fr);gap:8px;padding:9px;border-top:1px solid var(--border-color);font-size:.75rem;overflow-wrap:anywhere}}
+.admin-compare-row:first-child{{border-top:0}}.admin-compare-row>*{{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}}
+.admin-compare-head{{background:var(--bg-input);font-weight:900}}
+@media(max-width:640px){{.admin-review-kpis{{grid-template-columns:1fr 1fr}}.admin-review-card{{padding:11px}}.admin-compare-grid{{grid-template-columns:1fr}}.admin-compare-row{{grid-template-columns:72px minmax(0,1fr) minmax(0,1fr);gap:5px;padding:7px;font-size:.68rem}}.admin-review-images a{{width:82px;height:82px}}.admin-review-actions button{{flex:1 1 calc(50% - 8px)}}}}
+</style>
+<div class="admin-market-review">
+  <div class="admin-review-kpis">
+    <div><strong>{pending_count}</strong><span>إعلانات جديدة تنتظر المراجعة</span></div>
+    <div><strong>{verify_count}</strong><span>طلبات توثيق معلّقة</span></div>
+    <div><strong>{edit_count}</strong><span>طلبات تعديل معلّقة</span></div>
+  </div>
+  <section class="admin-review-section"><h3>🛍️ إعلانات المستعمل الجديدة</h3>
+    {''.join(listing_cards) if listing_cards else '<p class="muted">لا توجد إعلانات جديدة قيد المراجعة.</p>'}
+  </section>
+  <section class="admin-review-section"><h3>✏️ طلبات تعديل الإعلانات — مقارنة قبل وبعد</h3>
+    <p class="admin-note">لن تتغير بيانات الإعلان المنشور إلا بعد اعتماد التعديل. افتح المقارنة لمراجعة كل حقل والصور.</p>
+    {''.join(edit_cards) if edit_cards else '<p class="muted">لا توجد طلبات تعديل معلّقة.</p>'}
+  </section>
+  <section class="admin-review-section"><h3>🛡️ طلبات توثيق البائعين</h3>
+    <p class="admin-note">افتح بيانات الحساب ونشاط البائع قبل اتخاذ القرار. طلب التوثيق الحالي لا يتضمن مستند هوية مرفقاً.</p>
+    {''.join(verify_cards) if verify_cards else '<p class="muted">لا توجد طلبات توثيق معلّقة.</p>'}
+  </section>
+  <section class="admin-review-section"><h3>🧾 سجل قرارات الإدارة</h3>
+    {table(['الإجراء','المرجع','الوقت'],audit_rows) if audit_rows else '<p class="muted">لا توجد قرارات مسجلة بعد.</p>'}
+  </section>
+</div>'''
+
+
 def catalog_cards(rows):
     out=[]
     for x in rows:
@@ -1138,7 +1408,7 @@ def install(app, module):
             </nav>
             <section class="admin-tab-panel active" data-admin-panel="overview"><div class="admin-panel-heading"><h2>📊 نظرة عامة</h2><p>ملخص سريع لحالة صيدة.</p></div><div class="admin-stat-grid">{stat_html}</div>
                 <div class="admin-quick-links"><a href="/messages">💬 محادثات السوق</a><a href="/offers">🤝 عروض الأسعار</a><a href="/notifications">🔔 مركز الإشعارات</a><a href="/used">🛍️ سوق المستعمل</a></div></section>
-            <section class="admin-tab-panel" data-admin-panel="market" hidden><div class="admin-panel-heading"><h2>🛍️ إدارة سوق المستعمل</h2><p>راجع الإعلانات وطلبات توثيق البائعين وسجل القرارات.</p></div>{seeda_v5.admin_panel()}</section>
+            <section class="admin-tab-panel" data-admin-panel="market" hidden><div class="admin-panel-heading"><h2>🛍️ إدارة سوق المستعمل</h2><p>راجع الإعلانات وطلبات توثيق البائعين وسجل القرارات.</p></div>{admin_used_market_panel()}</section>
             <section class="admin-tab-panel" data-admin-panel="reports" hidden><div class="admin-panel-heading"><h2>🚩 البلاغات المفتوحة</h2><p>راجع البلاغ وافتح الإعلان قبل إغلاقه.</p></div>{table(['الإعلان والمبلّغ','سبب البلاغ','التاريخ','الإجراء'],report_rows) if report_rows else '<p class="muted">لا توجد بلاغات مفتوحة.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="users" hidden><div class="admin-panel-heading"><h2>👥 إدارة المستخدمين</h2><p>ابحث عن حساب وافتح ملفه العام لمراجعة إعلاناته.</p></div>
                 <form class="admin-user-search" method="get" action="/admin"><input name="user_q" value="{e(user_q)}" maxlength="80" placeholder="ابحث بالاسم أو البريد الإلكتروني"><button class="btn-primary">بحث</button><a class="btn-outline" href="/admin">مسح</a></form>
@@ -1165,7 +1435,7 @@ def install(app, module):
                     status.textContent=form.action.includes('/listing-edit/')?(state==='approved'?'✓ تم اعتماد التعديل':'✓ تم رفض التعديل'):form.action.includes('/verify/')?(state==='approved'?'✓ تم اعتماد الحساب':'✓ تم رفض التوثيق'):(state==='approved'?'✓ تم نشر الإعلان':'✓ تم رفض الإعلان');status.classList.add('is-success');
                     const row=form.closest('tr');if(row){row.classList.add('admin-row-reviewed');row.style.opacity='.62';row.style.transition='opacity .25s ease';if(row.cells[1])row.cells[1].textContent=state==='approved'?'تم الاعتماد':'مرفوض'}
                     buttons.forEach(b=>b.remove());
-                    const kpis=[...document.querySelectorAll('.admin-kpi strong')];const index=form.action.includes('/verify/')?1:form.action.includes('/listing-edit/')?2:0;const count=kpis[index];if(count&&count.textContent.trim()!=='0')count.textContent=String(Math.max(0,Number(count.textContent)-1));
+                    const kpis=[...document.querySelectorAll('.admin-review-kpis strong,.admin-kpi strong')];const index=form.action.includes('/verify/')?1:form.action.includes('/listing-edit/')?2:0;const count=kpis[index];if(count&&count.textContent.trim()!=='0')count.textContent=String(Math.max(0,Number(count.textContent)-1));
                 }catch(error){status.textContent=error.message;buttons.forEach(b=>b.disabled=false)}
             });
         });
@@ -1219,7 +1489,7 @@ def used_edit_control(listing_id, user, owner, row):
         <label>السعر بالدينار البحريني</label><input name="price" type="number" min="0.001" max="1000000" step="0.001" required value="{float(row.get('price') or 0):.3f}">
         <label>رقم واتساب</label><input name="whatsapp" maxlength="20" value="{e(row.get('whatsapp') or '')}">
         <label>اسم مستخدم تيليجرام</label><input name="telegram" maxlength="40" value="{e(row.get('telegram') or '')}">
-        <label>صور جديدة (اختياري — استبدال الصور الحالية، حتى 4 صور)</label><input type="file" name="photos" accept="image/jpeg,image/png,image/webp" multiple>
+        <label>صور جديدة (اختياري — استبدال الصور الحالية، حتى 4 صور)</label><input type="file" name="photos" accept="image/*" multiple>
         <div class="used-edit-checks"><label><input type="checkbox" name="remove_photos"> حذف الصور الحالية</label><label><input type="checkbox" name="negotiable" {'checked' if row.get('negotiable') else ''}> قابل للتفاوض</label><label><input type="checkbox" name="has_box" {'checked' if row.get('has_box') else ''}> بالكرتون</label><label><input type="checkbox" name="has_warranty" {'checked' if row.get('has_warranty') else ''}> عليه ضمان</label></div>
         <button class="btn-primary" type="submit" {'disabled' if pending else ''}>إرسال طلب التعديل للإدارة</button><span id="usedEditRequestStatus" role="status"></span>
       </form></details></section>'''

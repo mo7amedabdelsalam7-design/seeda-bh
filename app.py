@@ -42,6 +42,18 @@ except Exception:
     ImageDraw = None
     ImageFont = None
 
+# Optional decoders for iPhone HEIC/HEIF and modern AVIF uploads.
+# When installed, Pillow normalizes these formats to browser-safe WebP below.
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except Exception:
+    pillow_heif = None
+try:
+    import pillow_avif  # noqa: F401 - importing registers the AVIF opener
+except Exception:
+    pillow_avif = None
+
 try:
     from image_service import compress_image as _service_compress_image
 except Exception:
@@ -65,6 +77,23 @@ MICROLESS_IMAGES_DIR = STATIC_DIR / "images" / "microless"
 MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 USED_UPLOADS_DIR = STATIC_DIR / "uploads" / "used"
 USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+# Admin preview watermark. Keep this attribute on the app module because
+# the marketplace admin renderer reads it through SF.A.
+USED_WATERMARK_URL = "/static/seeda-logo.webp"
+SEEDA_LOGO_CANDIDATES = (
+    BASE_DIR / "logo.png",
+    BASE_DIR / "logo.webp",
+    STATIC_DIR / "seeda-logo.webp",
+)
+
+def _seeda_logo_path():
+    for candidate in SEEDA_LOGO_CANDIDATES:
+        try:
+            if candidate.is_file():
+                return candidate
+        except Exception:
+            pass
+    return None
 
 AIVI_IMAGE_PATH = STATIC_DIR / "aivi_bh.png"
 SOKO_IMAGE_PATH = STATIC_DIR / "soko_bh.png"
@@ -3785,9 +3814,13 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
         return None
     ctype = (upload.content_type or "").lower().split(";", 1)[0].strip()
     ext_orig = Path(upload.filename).suffix.lower()
-    allowed_ext = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
-    allowed_types = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "application/octet-stream"}
-    if ext_orig not in allowed_ext and ctype not in allowed_types:
+    # Accept image/* from modern phones/cameras. The actual bytes are still
+    # decoded by Pillow (or an optional HEIF/AVIF plugin) before saving.
+    known_image_ext = {
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+        ".heic", ".heif", ".avif"
+    }
+    if not (ctype.startswith("image/") or ext_orig in known_image_ext or ctype == "application/octet-stream"):
         return None
     try:
         raw_bytes = upload.file.read(8 * 1024 * 1024 + 1)
@@ -3818,8 +3851,8 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
                 if max(image.size) > 1600:
                     image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
 
-                logo_path = BASE_DIR / "logo.png"
-                if logo_path.is_file():
+                logo_path = _seeda_logo_path()
+                if logo_path and logo_path.is_file():
                     try:
                         with Image.open(logo_path) as logo_source:
                             mark = logo_source.convert("RGBA")
@@ -3881,8 +3914,8 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
                     try:
                         with Image.open(BytesIO(compressed_bytes)) as converted:
                             image = converted.convert("RGB")
-                        logo_path = BASE_DIR / "logo.png"
-                        if logo_path.is_file():
+                        logo_path = _seeda_logo_path()
+                        if logo_path and logo_path.is_file():
                             try:
                                 with Image.open(logo_path) as logo_source:
                                     mark = logo_source.convert("RGBA")
@@ -3944,8 +3977,8 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
 def _apply_seeda_watermark(image):
     """Apply a small official logo watermark, with a branded text fallback."""
     image = image.convert("RGB")
-    logo_path = BASE_DIR / "logo.png"
-    if logo_path.is_file():
+    logo_path = _seeda_logo_path()
+    if logo_path and logo_path.is_file():
         try:
             with Image.open(logo_path) as logo_source:
                 mark = logo_source.convert("RGBA")
@@ -4202,7 +4235,7 @@ def img_proxy(url: str = Query(..., min_length=5)):
 @app.get("/favicon.svg", include_in_schema=False)
 def favicon():
     logo_path = BASE_DIR / "logo.png"
-    if logo_path.exists():
+    if logo_path.is_file():
         return FileResponse(str(logo_path), media_type="image/png")
     svg = r"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
       <rect width="64" height="64" rx="16" fill="#CE1126"/>
@@ -4216,7 +4249,7 @@ def favicon():
 @app.get("/logo.png", include_in_schema=False)
 def serve_logo():
     logo_path = BASE_DIR / "logo.png"
-    if logo_path.exists():
+    if logo_path.is_file():
         return FileResponse(str(logo_path), media_type="image/png")
     return Response(status_code=404)
 
@@ -7571,10 +7604,10 @@ def page_used_new(request: Request, error: str = ""):
             </div>
 
             <div class="form-group">
-                <label>صور الغرض الحقيقية (لحد 4 صور — بصيغة JPG/PNG/WEBP)</label>
-                <input type="file" id="usedPhotosInput" name="photos" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple />
+                <label>صور الغرض الحقيقية (لحد 4 صور — JPG/PNG/WEBP/GIF/BMP/TIFF/HEIC/AVIF)</label>
+                <input type="file" id="usedPhotosInput" name="photos" accept="image/*" multiple />
                 <div id="usedPhotoPreview" class="used-photo-preview" aria-live="polite"></div>
-                <small class="muted">اختر حتى 4 صور. الصور غير المدعومة أو التي لا يمكن تحويلها ستظهر لك رسالة بدلاً من نشر صورة افتراضية.</small>
+                <small class="muted">اختر حتى 4 صور. صيدة بتحوّل صيغ الصور المدعومة تلقائياً إلى صيغة مناسبة للعرض على الموقع.</small>
             </div>
 
             <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:20px;">
@@ -7584,7 +7617,7 @@ def page_used_new(request: Request, error: str = ""):
         </form>
     </div>
     """
-    preview_script = r"""<script>(()=>{const input=document.getElementById('usedPhotosInput'),host=document.getElementById('usedPhotoPreview');if(!input||!host)return;let urls=[];input.addEventListener('change',()=>{urls.forEach(URL.revokeObjectURL);urls=[];host.replaceChildren();const files=[...(input.files||[])];if(files.length>4){input.value='';const note=document.createElement('small');note.textContent='الحد الأقصى 4 صور في الإعلان الواحد.';host.append(note);return}for(const file of files){if(!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type)){const note=document.createElement('small');note.textContent='نوع صورة غير مدعوم: '+file.name;host.append(note);continue}const url=URL.createObjectURL(file);urls.push(url);const wrap=document.createElement('div'),img=document.createElement('img'),name=document.createElement('small');img.src=url;img.alt='معاينة '+file.name;name.textContent=file.name;wrap.append(img,name);host.append(wrap)}});window.addEventListener('pagehide',()=>urls.forEach(URL.revokeObjectURL))})();</script>"""
+    preview_script = r"""<script>(()=>{const input=document.getElementById('usedPhotosInput'),host=document.getElementById('usedPhotoPreview');if(!input||!host)return;let urls=[];input.addEventListener('change',()=>{urls.forEach(URL.revokeObjectURL);urls=[];host.replaceChildren();const files=[...(input.files||[])];if(files.length>4){input.value='';const note=document.createElement('small');note.textContent='الحد الأقصى 4 صور في الإعلان الواحد.';host.append(note);return}for(const file of files){if(!file.type.startsWith('image/')&&!/\.(jpe?g|png|webp|gif|bmp|tiff?|heic|heif|avif)$/i.test(file.name)){const note=document.createElement('small');note.textContent='الملف ليس بصيغة صورة: '+file.name;host.append(note);continue}const url=URL.createObjectURL(file);urls.push(url);const wrap=document.createElement('div'),img=document.createElement('img'),name=document.createElement('small');img.src=url;img.alt='معاينة '+file.name;img.onerror=()=>{img.remove();const hint=document.createElement('span');hint.textContent='سيتم فحص وتحويل الصورة عند الرفع';hint.style.cssText='display:grid;place-items:center;width:82px;height:82px;padding:5px;text-align:center;font-size:11px;background:var(--bg-input);border-radius:12px';wrap.prepend(hint)};name.textContent=file.name;wrap.append(img,name);host.append(wrap)}});window.addEventListener('pagehide',()=>urls.forEach(URL.revokeObjectURL))})();</script>"""
     return render_layout("أضف إعلان مستعمل", "used", body, extra_script=preview_script, user=user)
 
 
@@ -7633,10 +7666,10 @@ async def post_used_new(
         saved_paths: list[str] = []
         for up in uploaded_files:
             saved_url = _save_uploaded_used_image(up)
-            if saved_url:
-                saved_paths.append(saved_url)
-        if uploaded_files and not saved_paths:
-            return RedirectResponse("/used/new?error=" + quote("تعذر معالجة الصور. ارفع صورة JPG أو PNG أو WEBP واضحة، أو جرّب تحويل صورة HEIC إلى JPG."), status_code=303)
+            if not saved_url:
+                _delete_used_image_files(saved_paths)
+                return RedirectResponse("/used/new?error=" + quote("تعذر قراءة إحدى الصور. جرّب JPG أو PNG أو WEBP أو HEIC/AVIF، وتأكد أن حجم كل صورة أقل من 8 ميجابايت."), status_code=303)
+            saved_paths.append(saved_url)
 
         now = time.time()
         cur.execute(

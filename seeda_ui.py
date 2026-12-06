@@ -582,3 +582,52 @@ html,body{max-width:100vw;overflow-x:clip;overscroll-behavior-x:none}
 @media(max-width:640px){#usedGalleryModal{padding:8px}#usedGalleryModal .ug-stage{width:100%;height:100%}#usedGalleryModal button{min-width:42px;min-height:42px}.used-zoom-hint{bottom:8px;left:8px;font-size:.65rem}}
 </style>
 '''
+
+
+CSS += r'''<style id="seeda-v72-iphone-horizontal-fix">
+/* iOS standalone: keep the document locked to the device width.
+   Inner components may scroll vertically; the page itself never pans sideways. */
+@supports (-webkit-touch-callout:none) {
+  @media (display-mode:standalone) {
+    html, body {
+      width:100% !important;
+      max-width:100% !important;
+      overflow-x:hidden !important;
+      overscroll-behavior-x:none !important;
+      background-image:none !important;
+      background-attachment:scroll !important;
+    }
+    body::before, body::after,
+    .hero-box::before, .hero-box::after,
+    .hero-showcase::before, .hero-showcase::after {
+      display:none !important;
+      content:none !important;
+      animation:none !important;
+      filter:none !important;
+      -webkit-filter:none !important;
+    }
+    .navbar {
+      -webkit-backdrop-filter:none !important;
+      backdrop-filter:none !important;
+      filter:none !important;
+      transform:none !important;
+    }
+  }
+}
+@media(max-width:640px) {
+  html, body {
+    width:100% !important;
+    max-width:100% !important;
+    overflow-x:hidden !important;
+    overscroll-behavior-x:none !important;
+  }
+  body { background-attachment:scroll !important; }
+  main, main.container, .container, .navbar, .navbar-inner,
+  .hero-box, .hero-showcase, .admin-dashboard, .admin-tab-panel {
+    box-sizing:border-box !important;
+    min-width:0 !important;
+    max-width:100% !important;
+  }
+}
+</style>
+'''
