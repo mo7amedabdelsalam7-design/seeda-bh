@@ -533,3 +533,202 @@ CSS += r"""
 #navActionsStrip .theme-btn .theme-icon{display:block!important;font-size:1.15rem!important;line-height:1}
 </style>
 """
+
+CSS += r"""
+<style id="seeda-v7-mobile-gallery-notifications">
+/* Keep the document inside the device viewport; only explicitly designed strips may scroll sideways. */
+html,body{width:100%;max-width:100%;overflow-x:hidden!important;overscroll-behavior-x:none;-webkit-text-size-adjust:100%;touch-action:pan-y}
+body{background-attachment:scroll!important}
+.container,main.container,.navbar,.navbar-inner,main,.hero-box,.hero-showcase,.used-detail-layout,.used-detail-gallery,.used-detail-info{min-width:0;max-width:100%}
+main.container{width:100%;overflow-x:clip}
+.hero-box{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr)}
+.hero-box>*{min-width:0}
+.nav-links,#navActionsStrip.nav-actions{touch-action:pan-x;overscroll-behavior-x:contain}
+/* Used-market images carry a visible Seeda mark, including older listings. */
+.used-photo-wrap{position:relative;display:block;min-width:0;overflow:hidden;border-radius:inherit}
+.used-photo-wrap>img{display:block;width:100%;height:100%;object-fit:cover}
+.used-photo-watermark{position:absolute;right:7px;bottom:7px;z-index:4;width:42px;height:42px;object-fit:contain!important;padding:2px;border-radius:8px;background:rgba(255,255,255,.84);box-shadow:0 2px 10px #0005;opacity:.94;pointer-events:none}
+.used-photo-watermark.is-small{width:27px;height:27px;right:4px;bottom:4px;border-radius:6px}
+.used-detail-main-image{position:relative;cursor:zoom-in;touch-action:pan-y}
+.used-detail-main-image .used-photo-watermark{width:56px;height:56px;right:13px;bottom:13px}
+.used-detail-thumbnails button{position:relative;display:block;width:68px;height:68px;padding:0;border:1px solid var(--border-color);border-radius:12px;overflow:hidden;background:#fff;cursor:pointer;flex:0 0 68px}
+.used-detail-thumbnails button img{width:100%;height:100%;object-fit:contain!important;padding:3px}
+.used-detail-thumbnails button[aria-current="true"]{border:2px solid var(--bh-red-bright);box-shadow:0 0 0 2px #ff375722}
+.used-gallery-modal[hidden]{display:none!important}
+.used-gallery-modal{position:fixed;inset:0;z-index:20050;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));background:rgba(3,7,18,.96);color:#fff;overscroll-behavior:contain;touch-action:pan-y}
+.used-gallery-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.used-gallery-toolbar button,.used-gallery-nav button{min-width:42px;min-height:42px;border:1px solid #ffffff35;border-radius:12px;background:#ffffff18;color:#fff;font:800 14px Cairo,sans-serif;cursor:pointer}
+.used-gallery-count{font-weight:900;font-size:.85rem;color:#e5e7eb}
+.used-gallery-stage{position:relative;min-height:0;display:grid;place-items:center;overflow:hidden;touch-action:pan-y}
+.used-gallery-stage img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;transform:scale(1);transform-origin:center;transition:transform .2s ease;user-select:none;-webkit-user-drag:none}
+.used-gallery-stage img.is-zoomed{transform:scale(2);cursor:zoom-out}
+.used-gallery-nav{display:flex;align-items:center;justify-content:center;gap:12px}
+.used-gallery-nav button{padding:0 16px}
+/* Notification panel is placed above the page layer and stays clickable on touch screens. */
+#seedaNoticePanel.seeda-notice-panel{position:fixed!important;top:88px;right:12px;left:auto;width:min(380px,calc(100vw - 24px));max-height:min(68dvh,540px);z-index:20040;overflow:hidden;pointer-events:auto;box-shadow:0 22px 70px #0008}
+#seedaNoticePanel .seeda-notice-list{min-height:0;max-height:min(54dvh,430px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+#seedaNoticeBell{position:relative;z-index:2;pointer-events:auto;touch-action:manipulation}
+/* iPhone Add-to-Home-Screen helper. */
+.seeda-ios-install-backdrop[hidden]{display:none!important}
+.seeda-ios-install-backdrop{position:fixed;inset:0;z-index:30000;display:grid;place-items:center;padding:18px;background:rgba(2,6,23,.72)}
+.seeda-ios-install-card{width:min(420px,100%);padding:20px;border:1px solid var(--border-color);border-radius:22px;background:var(--bg-card);color:var(--text-primary);box-shadow:0 24px 70px #0008;direction:rtl}
+.seeda-ios-install-card h2{font-size:1.15rem;font-weight:900;margin-bottom:8px}
+.seeda-ios-install-card p,.seeda-ios-install-card li{color:var(--text-secondary);font-size:.86rem;line-height:1.8}
+.seeda-ios-install-card ol{padding-inline-start:22px;margin:10px 0 16px}
+.seeda-ios-install-card button{width:100%;min-height:44px;border:0;border-radius:12px;background:linear-gradient(135deg,#ce1126,#a10d24);color:#fff;font:900 14px Cairo,sans-serif}
+@media(max-width:640px){
+  html,body{overflow-x:hidden!important;touch-action:pan-y!important}
+  body{background:var(--bg-main)!important;background-image:none!important;background-attachment:scroll!important}
+  .container,main.container{width:100%!important;max-width:100%!important;min-width:0!important;padding-inline:10px!important}
+  .hero-box{grid-template-columns:minmax(0,1fr)!important;overflow:hidden!important;background:linear-gradient(135deg,rgba(206,17,38,.10),var(--bg-surface) 72%)!important}
+  .hero-box::before,.hero-box::after{display:none!important;content:none!important;animation:none!important}
+  .hero-title,.hero-desc,.hero-showcase,.hero-stats{min-width:0;max-width:100%;overflow-wrap:anywhere}
+  .categories-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}
+  .categories-grid .cat-card{width:100%!important;min-width:0!important;min-height:100px!important;padding:8px 6px!important;gap:5px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;text-align:center!important}
+  .categories-grid .cat-card>div{width:100%!important;min-width:0!important;display:flex!important;flex-direction:column!important;align-items:center!important;gap:5px!important}
+  .categories-grid .cat-card strong,.categories-grid .cat-card h3,.categories-grid .cat-card span{display:block!important;max-width:100%!important;font-size:clamp(.61rem,2.35vw,.75rem)!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important;text-align:center!important}
+  .categories-grid .cat-badge-icon{width:34px!important;height:34px!important;flex:0 0 34px!important;font-size:.95rem!important}
+  .categories-grid .cat-arrow{display:none!important}
+  .stores-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
+  .stores-grid .store-card{min-width:0!important;width:100%!important;padding:7px 4px!important;overflow:hidden!important}
+  .stores-grid .store-card strong,.stores-grid .store-card h3,.stores-grid .store-card .store-name{font-size:clamp(.56rem,2.15vw,.68rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
+  .used-photo-watermark{width:34px;height:34px;right:5px;bottom:5px}
+  .used-detail-main-image .used-photo-watermark{width:46px;height:46px;right:9px;bottom:9px}
+  #seedaNoticePanel.seeda-notice-panel{top:76px;right:8px;left:8px;width:auto;max-height:66dvh}
+}
+@media(prefers-reduced-motion:reduce){.used-gallery-stage img{transition:none!important}}
+</style>
+"""
+
+
+CSS += r"""
+<style id="seeda-v7-mobile-gallery-notifications">
+/* Keep the document inside the device viewport; only explicitly designed strips may scroll sideways. */
+html,body{width:100%;max-width:100%;overflow-x:hidden!important;overscroll-behavior-x:none;-webkit-text-size-adjust:100%;touch-action:pan-y}
+body{background-attachment:scroll!important}
+.container,main.container,.navbar,.navbar-inner,main,.hero-box,.hero-showcase,.used-detail-layout,.used-detail-gallery,.used-detail-info{min-width:0;max-width:100%}
+main.container{width:100%;overflow-x:clip}
+.hero-box{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr)}
+.hero-box>*{min-width:0}
+.nav-links,#navActionsStrip.nav-actions{touch-action:pan-x;overscroll-behavior-x:contain}
+/* Used-market images carry a visible Seeda mark, including older listings. */
+.used-photo-wrap{position:relative;display:block;min-width:0;overflow:hidden;border-radius:inherit}
+.used-photo-wrap>img{display:block;width:100%;height:100%;object-fit:cover}
+.used-photo-watermark{position:absolute;right:7px;bottom:7px;z-index:4;width:42px;height:42px;object-fit:contain!important;padding:2px;border-radius:8px;background:rgba(255,255,255,.84);box-shadow:0 2px 10px #0005;opacity:.94;pointer-events:none}
+.used-photo-watermark.is-small{width:27px;height:27px;right:4px;bottom:4px;border-radius:6px}
+.used-detail-main-image{position:relative;cursor:zoom-in;touch-action:pan-y}
+.used-detail-main-image .used-photo-watermark{width:56px;height:56px;right:13px;bottom:13px}
+.used-detail-thumbnails button{position:relative;display:block;width:68px;height:68px;padding:0;border:1px solid var(--border-color);border-radius:12px;overflow:hidden;background:#fff;cursor:pointer;flex:0 0 68px}
+.used-detail-thumbnails button img{width:100%;height:100%;object-fit:contain!important;padding:3px}
+.used-detail-thumbnails button[aria-current="true"]{border:2px solid var(--bh-red-bright);box-shadow:0 0 0 2px #ff375722}
+.used-gallery-modal[hidden]{display:none!important}
+.used-gallery-modal{position:fixed;inset:0;z-index:20050;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));background:rgba(3,7,18,.96);color:#fff;overscroll-behavior:contain;touch-action:pan-y}
+.used-gallery-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.used-gallery-toolbar button,.used-gallery-nav button{min-width:42px;min-height:42px;border:1px solid #ffffff35;border-radius:12px;background:#ffffff18;color:#fff;font:800 14px Cairo,sans-serif;cursor:pointer}
+.used-gallery-count{font-weight:900;font-size:.85rem;color:#e5e7eb}
+.used-gallery-stage{position:relative;min-height:0;display:grid;place-items:center;overflow:hidden;touch-action:pan-y}
+.used-gallery-stage img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;transform:scale(1);transform-origin:center;transition:transform .2s ease;user-select:none;-webkit-user-drag:none}
+.used-gallery-stage img.is-zoomed{transform:scale(2);cursor:zoom-out}
+.used-gallery-nav{display:flex;align-items:center;justify-content:center;gap:12px}
+.used-gallery-nav button{padding:0 16px}
+/* Notification panel is placed above the page layer and stays clickable on touch screens. */
+#seedaNoticePanel.seeda-notice-panel{position:fixed!important;top:88px;right:12px;left:auto;width:min(380px,calc(100vw - 24px));max-height:min(68dvh,540px);z-index:20040;overflow:hidden;pointer-events:auto;box-shadow:0 22px 70px #0008}
+#seedaNoticePanel .seeda-notice-list{min-height:0;max-height:min(54dvh,430px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+#seedaNoticeBell{position:relative;z-index:2;pointer-events:auto;touch-action:manipulation}
+/* iPhone Add-to-Home-Screen helper. */
+.seeda-ios-install-backdrop[hidden]{display:none!important}
+.seeda-ios-install-backdrop{position:fixed;inset:0;z-index:30000;display:grid;place-items:center;padding:18px;background:rgba(2,6,23,.72)}
+.seeda-ios-install-card{width:min(420px,100%);padding:20px;border:1px solid var(--border-color);border-radius:22px;background:var(--bg-card);color:var(--text-primary);box-shadow:0 24px 70px #0008;direction:rtl}
+.seeda-ios-install-card h2{font-size:1.15rem;font-weight:900;margin-bottom:8px}
+.seeda-ios-install-card p,.seeda-ios-install-card li{color:var(--text-secondary);font-size:.86rem;line-height:1.8}
+.seeda-ios-install-card ol{padding-inline-start:22px;margin:10px 0 16px}
+.seeda-ios-install-card button{width:100%;min-height:44px;border:0;border-radius:12px;background:linear-gradient(135deg,#ce1126,#a10d24);color:#fff;font:900 14px Cairo,sans-serif}
+@media(max-width:640px){
+  html,body{overflow-x:hidden!important;touch-action:pan-y!important}
+  body{background:var(--bg-main)!important;background-image:none!important;background-attachment:scroll!important}
+  .container,main.container{width:100%!important;max-width:100%!important;min-width:0!important;padding-inline:10px!important}
+  .hero-box{grid-template-columns:minmax(0,1fr)!important;overflow:hidden!important;background:linear-gradient(135deg,rgba(206,17,38,.10),var(--bg-surface) 72%)!important}
+  .hero-box::before,.hero-box::after{display:none!important;content:none!important;animation:none!important}
+  .hero-title,.hero-desc,.hero-showcase,.hero-stats{min-width:0;max-width:100%;overflow-wrap:anywhere}
+  .categories-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}
+  .categories-grid .cat-card{width:100%!important;min-width:0!important;min-height:100px!important;padding:8px 6px!important;gap:5px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;text-align:center!important}
+  .categories-grid .cat-card>div{width:100%!important;min-width:0!important;display:flex!important;flex-direction:column!important;align-items:center!important;gap:5px!important}
+  .categories-grid .cat-card strong,.categories-grid .cat-card h3,.categories-grid .cat-card span{display:block!important;max-width:100%!important;font-size:clamp(.61rem,2.35vw,.75rem)!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important;text-align:center!important}
+  .categories-grid .cat-badge-icon{width:34px!important;height:34px!important;flex:0 0 34px!important;font-size:.95rem!important}
+  .categories-grid .cat-arrow{display:none!important}
+  .stores-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
+  .stores-grid .store-card{min-width:0!important;width:100%!important;padding:7px 4px!important;overflow:hidden!important}
+  .stores-grid .store-card strong,.stores-grid .store-card h3,.stores-grid .store-card .store-name{font-size:clamp(.56rem,2.15vw,.68rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
+  .used-photo-watermark{width:34px;height:34px;right:5px;bottom:5px}
+  .used-detail-main-image .used-photo-watermark{width:46px;height:46px;right:9px;bottom:9px}
+  #seedaNoticePanel.seeda-notice-panel{top:76px;right:8px;left:8px;width:auto;max-height:66dvh}
+}
+@media(prefers-reduced-motion:reduce){.used-gallery-stage img{transition:none!important}}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-used-photo-fit">
+.deal-thumb.used-card-media{position:relative;overflow:hidden}
+.deal-thumb.used-card-media .used-photo-wrap{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit}
+.deal-thumb.used-card-media .used-photo-wrap>img:first-child{width:100%;height:100%;object-fit:contain;background:#fff}
+.used-detail-thumbnails button .used-photo-watermark{width:23px;height:23px;right:3px;bottom:3px}
+.admin-edit-photo-preview .used-photo-wrap{width:90px;height:90px;flex:0 0 90px;border-radius:10px;background:#fff}
+.admin-edit-photo-preview .used-photo-wrap>img:first-child{width:100%;height:100%;object-fit:contain}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-category-touch">
+html,body{touch-action:pan-x pan-y}
+@media(max-width:640px){
+  html,body{touch-action:pan-x pan-y!important}
+  .cats-strip{max-width:100%;touch-action:pan-x pan-y;overscroll-behavior-x:contain}
+  .cats-strip .cat-card{flex:0 0 clamp(148px,43vw,178px)!important;min-width:0!important;width:clamp(148px,43vw,178px)!important;padding:10px 9px!important;gap:7px!important}
+  .cats-strip .cat-card>div{gap:7px!important;align-items:center!important}
+  .cats-strip .cat-card>div>div:last-child{min-width:0!important;flex:1 1 auto!important}
+  .cats-strip .cat-card>div>div:last-child>div:first-child{font-size:clamp(.68rem,2.8vw,.82rem)!important;line-height:1.25!important;white-space:normal!important;overflow:visible!important;text-overflow:clip!important;overflow-wrap:anywhere!important}
+  .cats-strip .cat-card>div>div:last-child>div:last-child{font-size:clamp(.56rem,2.2vw,.67rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important}
+  .categories-grid .cat-card>div{flex-direction:column!important;align-items:center!important;justify-content:center!important;gap:6px!important}
+  .categories-grid .cat-card>div>div{min-width:0!important;width:100%!important}
+  .categories-grid .cat-card>div>div>div:first-child{font-size:clamp(.68rem,2.8vw,.82rem)!important;line-height:1.25!important;white-space:normal!important;overflow:visible!important;text-overflow:clip!important;overflow-wrap:anywhere!important}
+  .categories-grid .cat-card>div>div>div:last-child{font-size:clamp(.56rem,2.2vw,.67rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important}
+}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-ios-install-button">
+@media(max-width:640px){.nav-actions #seedaInstall.ios-install{font-size:0!important;width:38px!important;min-width:38px!important;height:38px!important}.nav-actions #seedaInstall.ios-install::before{content:"＋"!important;font-size:1.25rem!important}}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-watermark-size-override">
+.used-photo-wrap>img.used-photo-watermark{width:42px!important;height:42px!important;object-fit:contain!important}
+.used-photo-wrap>img.used-photo-watermark.is-small{width:27px!important;height:27px!important}
+.deal-thumb.used-card-media .used-photo-wrap>img.used-photo-watermark{width:42px!important;height:42px!important}
+.admin-edit-photo-preview .used-photo-wrap>img.used-photo-watermark{width:27px!important;height:27px!important}
+.used-gallery-stage,.used-gallery-stage img{touch-action:pan-x pan-y pinch-zoom}
+@media(max-width:640px){.used-photo-wrap>img.used-photo-watermark{width:34px!important;height:34px!important}.used-photo-wrap>img.used-photo-watermark.is-small{width:27px!important;height:27px!important}}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-home-header-wrap">
+/* The last home section has two inline action links; let them wrap so they never widen the mobile layout viewport. */
+main.container>section:last-child{min-width:0;max-width:100%;overflow:hidden}
+main.container>section:last-child .sec-head{min-width:0;max-width:100%;flex-wrap:wrap;gap:9px}
+main.container>section:last-child .sec-head>div:first-child{min-width:0;flex:1 1 220px;max-width:100%}
+main.container>section:last-child .sec-head>div:last-child{min-width:0;max-width:100%;width:100%;display:flex;flex-wrap:wrap!important;gap:8px!important}
+main.container>section:last-child .sec-head>div:last-child a{flex:1 1 135px;min-width:0;max-width:100%;white-space:normal;text-align:center;line-height:1.35}
+</style>
+"""
+
+CSS += r"""
+<style id="seeda-v7-contained-button-effects">
+/* Keep the animated shine pseudo-element inside its own button; otherwise it can enlarge the RTL layout viewport. */
+.btn-primary,.btn-buy{position:relative;overflow:hidden;isolation:isolate}
+.btn-primary::after,.btn-buy::after{pointer-events:none}
+</style>
+"""

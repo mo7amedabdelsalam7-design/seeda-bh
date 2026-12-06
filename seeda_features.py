@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 A = None
 LOG = logging.getLogger('seeda.features')
 PUBLIC_BASE = os.getenv('SEEDA_PUBLIC_URL', 'https://seeda-bh.onrender.com').strip().rstrip('/') or 'https://seeda-bh.onrender.com'
-RELEASE = '6.2'
+RELEASE = '7.0'
 
 
 def e(value):
@@ -563,10 +563,32 @@ def seo_head(active_nav, page_title):
     # Used details and product detail set their own canonical at the route.
     robots = '<meta name="robots" content="noindex,nofollow">' if active_nav in {'targets','wishlist','notifications','admin','offers','my-used','login','register','me','messages','profile'} else ''
     desc = e(str(page_title)+' — صيدة البحرين لاكتشاف العروض ومراقبة تاريخ الأسعار بالدينار البحريني.')
-    return f'<meta name="description" content="{desc}"><meta property="og:title" content="{e(page_title)} | صيدة"><meta property="og:description" content="{desc}"><meta name="theme-color" content="#CE1126"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/pwa-icon/192.png">{canon}{robots}'
+    return f'<meta name="description" content="{desc}"><meta property="og:title" content="{e(page_title)} | صيدة"><meta property="og:description" content="{desc}"><meta name="theme-color" content="#CE1126"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="صيدة"><link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" sizes="180x180" href="/pwa-icon/180.png">{canon}{robots}'
 
 
-PWA_SCRIPT = '''<script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('/service-worker.js').catch(()=>{});let seedaInstall=null;window.addEventListener('beforeinstallprompt',ev=>{ev.preventDefault();seedaInstall=ev;let b=document.getElementById('seedaInstall');if(b)b.hidden=false;});window.addEventListener('DOMContentLoaded',()=>{let b=document.getElementById('seedaInstall');if(b)b.addEventListener('click',async()=>{if(seedaInstall){await seedaInstall.prompt();seedaInstall=null;b.hidden=true;}});});</script>'''
+PWA_SCRIPT = '''<script>
+(()=>{
+try{if('serviceWorker' in navigator)navigator.serviceWorker.register('/service-worker.js',{scope:'/'}).catch(()=>{})}catch(e){}
+let deferredInstall=null;
+const isIOS=/iphone|ipad|ipod/i.test(navigator.userAgent)||(/Macintosh/i.test(navigator.userAgent)&&navigator.maxTouchPoints>1);
+const isStandalone=()=>!!(window.navigator.standalone||window.matchMedia('(display-mode: standalone)').matches);
+function showIOSInstallHelp(){
+ let modal=document.getElementById('seedaIOSInstallHelp');
+ if(!modal){modal=document.createElement('div');modal.id='seedaIOSInstallHelp';modal.className='seeda-ios-install-backdrop';modal.hidden=true;modal.innerHTML='<section class="seeda-ios-install-card" role="dialog" aria-modal="true" aria-labelledby="seedaIOSInstallTitle"><h2 id="seedaIOSInstallTitle">ثبّت صيدة على الآيفون 📲</h2><p>تقدر تضيف صيدة كأيقونة على الشاشة الرئيسية وتفتحها مثل أي تطبيق.</p><ol><li>افتح الموقع من متصفح <b>Safari</b>.</li><li>اضغط زر المشاركة <b>⬆️</b> أسفل الشاشة.</li><li>اختر <b>إضافة إلى الشاشة الرئيسية</b>.</li><li>اضغط <b>إضافة</b>، وبتظهر أيقونة صيدة عندك.</li></ol><button type="button" id="seedaIOSInstallClose">تمام</button></section>';document.body.append(modal);modal.addEventListener('click',ev=>{if(ev.target===modal)modal.hidden=true});modal.querySelector('#seedaIOSInstallClose').addEventListener('click',()=>modal.hidden=true)}
+ modal.hidden=false;
+}
+window.addEventListener('beforeinstallprompt',ev=>{ev.preventDefault();deferredInstall=ev;const b=document.getElementById('seedaInstall');if(b){b.hidden=false;b.textContent='تثبيت صيدة'}});
+function initSeedaInstallButton(){
+ const b=document.getElementById('seedaInstall');if(!b)return;
+ if(isIOS&&!isStandalone()){b.hidden=false;b.textContent='أضف صيدة للشاشة الرئيسية';b.title='إضافة صيدة إلى الشاشة الرئيسية';b.setAttribute('aria-label','إضافة صيدة إلى الشاشة الرئيسية');b.classList.add('ios-install');b.addEventListener('click',showIOSInstallHelp);return}
+ if(deferredInstall&&!isStandalone())b.hidden=false;
+ b.addEventListener('click',async()=>{if(!deferredInstall)return;try{await deferredInstall.prompt();await deferredInstall.userChoice}catch(e){}deferredInstall=null;b.hidden=true});
+ if(isStandalone())b.hidden=true;
+}
+initSeedaInstallButton();
+})();
+</script>'''
+
 
 
 def install(app, module):
@@ -771,15 +793,15 @@ def install(app, module):
 
     @app.get('/manifest.webmanifest',include_in_schema=False)
     def manifest():
-        return JSONResponse({'id':'/','name':'صيدة البحرين','short_name':'صيدة','lang':'ar','dir':'rtl','start_url':'/','scope':'/','display':'standalone','background_color':'#070A10','theme_color':'#CE1126','icons':[{'src':f'/pwa-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any'} for n in (192,512)]},media_type='application/manifest+json')
+        return JSONResponse({'id':'/','name':'صيدة البحرين','short_name':'صيدة','lang':'ar','dir':'rtl','start_url':'/','scope':'/','display':'standalone','background_color':'#070A10','theme_color':'#CE1126','icons':[{'src':f'/pwa-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]},media_type='application/manifest+json')
 
     @app.get('/pwa-icon/{size}.png',include_in_schema=False)
     def icon(size:int):
-        if size not in (192,512): return Response(status_code=404)
+        if size not in (180,192,512): return Response(status_code=404)
         try:
             from PIL import Image,ImageOps
             from io import BytesIO
-            with Image.open(A.BASE_DIR/'logo.png') as im:
+            with Image.open(A.LOGO_PATH if getattr(A, 'LOGO_PATH', None) else (A.BASE_DIR/'logo.png')) as im:
                 canvas=Image.new('RGBA',(size,size),'#CE1126'); im=ImageOps.contain(im.convert('RGBA'),(int(size*.86),int(size*.86)));canvas.alpha_composite(im,((size-im.width)//2,(size-im.height)//2));b=BytesIO();canvas.save(b,'PNG');data=b.getvalue()
         except Exception: data=A._create_png_bytes(size,size,(206,17,38),(255,210,90))
         return Response(data,media_type='image/png',headers={'Cache-Control':'public,max-age=86400'})
@@ -787,7 +809,7 @@ def install(app, module):
     @app.get('/service-worker.js',include_in_schema=False)
     def service_worker():
         # No private account pages, API responses or session-bearing HTML cached.
-        js=r"""const CACHE='seeda-v61-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
+        js=r"""const CACHE='seeda-v70-public';const OFFLINE='/offline';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.add(OFFLINE)).then(()=>self.skipWaiting())));self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('seeda-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate'&&new URL(e.request.url).origin===self.location.origin&&!/^\/(?:robots\.txt|sitemap[^/]*(?:\/.*)?\.xml|sitemap\.xml|api\/|health|seo-check)/.test(new URL(e.request.url).pathname))e.respondWith(fetch(e.request).catch(()=>caches.match(OFFLINE)));});"""
         return Response(js+seeda_v5.PUSH_SW,media_type='application/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
 
     @app.get('/offline',include_in_schema=False)
@@ -947,6 +969,9 @@ def install(app, module):
             week_start=(datetime.now(timezone.utc).date()-timedelta(days=datetime.now(timezone.utc).weekday())).isoformat()
             for label,stmt in [
                 ('المستخدمون','SELECT COUNT(*) AS n FROM users'),
+                ('نشطون آخر 24 ساعة',"SELECT COUNT(*) AS n FROM users WHERE COALESCE(last_seen_at,0) >= EXTRACT(EPOCH FROM NOW()) - 86400" if getattr(conn,'kind','')=='pg' else "SELECT COUNT(*) AS n FROM users WHERE COALESCE(last_seen_at,0) >= strftime('%s','now') - 86400"),
+                ('مستخدمو iPhone',"SELECT COUNT(*) AS n FROM users WHERE LOWER(COALESCE(device_type,'')) LIKE '%iphone%' OR LOWER(COALESCE(device_type,'')) LIKE '%ipad%'"),
+                ('مستخدمو Android',"SELECT COUNT(*) AS n FROM users WHERE LOWER(COALESCE(device_type,'')) LIKE '%android%'"),
                 ('الحسابات المحظورة','SELECT COUNT(*) AS n FROM users WHERE COALESCE(is_banned,0)=1'),
                 ('طلبات تعديل معلّقة',"SELECT COUNT(*) AS n FROM v63_listing_edits WHERE state='pending'"),
                 ('محادثات دعم جديدة','SELECT COUNT(*) AS n FROM v63_admin_threads WHERE admin_unread>0'),
@@ -969,9 +994,9 @@ def install(app, module):
             user_q=str(request.query_params.get('user_q') or '').strip()[:80]
             if user_q:
                 pattern='%'+user_q+'%'
-                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason FROM users WHERE CAST(id AS TEXT) LIKE ? OR LOWER(COALESCE(name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) ORDER BY created_at DESC LIMIT 60",(pattern,pattern,pattern))
+                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason,device_type,device_os,device_browser,last_seen_at FROM users WHERE CAST(id AS TEXT) LIKE ? OR LOWER(COALESCE(name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) ORDER BY created_at DESC LIMIT 60",(pattern,pattern,pattern))
             else:
-                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason FROM users ORDER BY created_at DESC LIMIT 30")
+                cur.execute("SELECT id,name,email,created_at,COALESCE(is_banned,0) AS is_banned,ban_reason,device_type,device_os,device_browser,last_seen_at FROM users ORDER BY created_at DESC LIMIT 30")
             admin_users=cur.fetchall()
             cur.execute("""SELECT t.user_id,t.updated_at,t.admin_unread,t.user_unread,u.name,u.email,
                 (SELECT body FROM v63_admin_messages m WHERE m.user_id=t.user_id ORDER BY m.created_at DESC LIMIT 1) AS last_body
@@ -982,6 +1007,7 @@ def install(app, module):
                       e(r['reason']),e(A.format_time_ago(r['created_at'])),
                       f'<button class="btn-outline" data-report="{e(r["id"])}">إغلاق البلاغ</button>'] for r in reports]
         user_rows=[[e(r['id']),e(r.get('name') or 'بدون اسم'),e(r.get('email') or ''),
+                    e(' · '.join(x for x in [r.get('device_type'),r.get('device_os'),r.get('device_browser')] if x) or 'لم يُسجّل بعد') + '<small>آخر ظهور: '+e(A.format_time_ago(r.get('last_seen_at')) if r.get('last_seen_at') else 'غير معروف')+'</small>',
                     ('<span class="admin-status-off">محظور</span>' if int(r.get('is_banned') or 0) else '<span class="admin-status-ok">نشط</span>'),
                     f'<div class="admin-user-actions"><a class="btn-outline" href="/seller/{int(r["id"])}">الملف</a><a class="btn-outline" href="/admin/messages/{int(r["id"])}">محادثة</a><button type="button" class="btn-outline" data-user-ban="{int(r["id"])}" data-banned="{int(r.get("is_banned") or 0)}">{"إلغاء الحظر" if int(r.get("is_banned") or 0) else "حظر"}</button></div>'] for r in admin_users]
         support_rows=[[f'<strong>{e(r.get("name") or "مستخدم صيدة")}</strong><small>{e(r.get("email") or "")}</small>',e(str(r.get('last_body') or 'لا توجد رسائل')[:150]),e(A.format_time_ago(r.get('updated_at'))),f'<a class="btn-primary" href="/admin/messages/{int(r["user_id"])}">فتح المحادثة</a>',e(r.get('admin_unread') or 0)] for r in support_threads]
@@ -1012,7 +1038,7 @@ def install(app, module):
             <section class="admin-tab-panel" data-admin-panel="reports" hidden><div class="admin-panel-heading"><h2>🚩 البلاغات المفتوحة</h2><p>راجع البلاغ وافتح الإعلان قبل إغلاقه.</p></div>{table(['الإعلان والمبلّغ','سبب البلاغ','التاريخ','الإجراء'],report_rows) if report_rows else '<p class="muted">لا توجد بلاغات مفتوحة.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="users" hidden><div class="admin-panel-heading"><h2>👥 إدارة المستخدمين</h2><p>ابحث عن حساب وافتح ملفه العام لمراجعة إعلاناته.</p></div>
                 <form class="admin-user-search" method="get" action="/admin"><input name="user_q" value="{e(user_q)}" maxlength="80" placeholder="ابحث بالاسم أو البريد الإلكتروني"><button class="btn-primary">بحث</button><a class="btn-outline" href="/admin">مسح</a></form>
-                {table(['رقم الحساب','الاسم','البريد الإلكتروني','الحالة','الإجراءات'],user_rows) if user_rows else '<p class="muted">لا توجد حسابات مطابقة.</p>'}</section>
+                {table(['رقم الحساب','الاسم','البريد الإلكتروني','الجهاز وآخر ظهور','الحالة','الإجراءات'],user_rows) if user_rows else '<p class="muted">لا توجد حسابات مطابقة.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="support" hidden><div class="admin-panel-heading"><h2>💬 رسائل الدعم الخاصة</h2><p>محادثات مباشرة بين الإدارة والمستخدمين.</p></div>{table(['المستخدم','آخر رسالة','آخر نشاط','المحادثة','رسائل جديدة'],support_rows) if support_rows else '<p class="muted">لا توجد محادثات دعم حتى الآن.</p>'}</section>
             <section class="admin-tab-panel" data-admin-panel="monitor" hidden><div class="admin-panel-heading"><h2>📡 المراقبة والأسعار</h2><p>متابعة عمليات الفحص والمتاجر التي تحتاج مراجعة.</p></div>{monitor_html}</section>
             <section class="admin-tab-panel" data-admin-panel="feedback" hidden><div class="admin-panel-heading"><h2>💬 آراء المستخدمين</h2><p>اقتراحات وملاحظات العملاء.</p></div>{feedback_html}</section>

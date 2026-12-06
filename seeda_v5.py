@@ -323,7 +323,7 @@ def _profile_listing_cards(rows):
         images = SF.A._parse_images_json(row.get('images_json'))
         image = str(images[0]) if images else '/favicon.svg'
         cards.append(f'''<a class="deal-card seller-product-card" href="/used/{int(row['id'])}">
-            <div class="deal-thumb"><img src="{e(image)}" alt="{e(row.get('title'))}" loading="lazy" onerror="this.src='/favicon.svg'"></div>
+            <div class="deal-thumb used-card-media"><span class="used-photo-wrap"><img src="{e(image)}" alt="{e(row.get('title'))}" loading="lazy" onerror="this.src='/favicon.svg'"><img class="used-photo-watermark" src="{e(SF.A.USED_WATERMARK_URL)}" alt="صيدة" aria-hidden="true"></span></div>
             <div class="deal-body"><h3 class="deal-title">{e(row.get('title'))}</h3>
             <div class="price-now">{float(row.get('price') or 0):.3f} BHD</div>
             <p class="deal-cat">{e(row.get('area') or '')} · {e(row.get('condition') or '')}</p></div>
@@ -403,7 +403,7 @@ def admin_panel():
             payload={}
         summary=f"<strong>#{int(row['listing_id'])} {e(row.get('current_title') or 'إعلان')}</strong><small>{e(row.get('name') or 'مستخدم صيدة')} · {e(row.get('email') or '')}</small>"
         photos=payload.get('images') if isinstance(payload.get('images'),list) else None
-        photo_html=''.join(f'<img src="{e(url)}" alt="صورة مقترحة للتعديل" loading="lazy">' for url in (photos or []) if isinstance(url,str) and url.startswith('/static/uploads/used/'))
+        photo_html=''.join(f'<span class="used-photo-wrap"><img src="{e(url)}" alt="صورة مقترحة للتعديل" loading="lazy"><img class="used-photo-watermark is-small" src="{e(SF.A.USED_WATERMARK_URL)}" alt="صيدة" aria-hidden="true"></span>' for url in (photos or []) if isinstance(url,str) and url.startswith('/static/uploads/used/'))
         photo_note='سيتم حذف الصور الحالية' if photos==[] else ('صور جديدة مرفقة: '+str(len(photos)) if photos else 'الصور الحالية بدون تغيير')
         details=f"""{e(payload.get('title') or '')}<br><small>السعر: {e(payload.get('price') or '')} BHD · {e(payload.get('area') or '')} · {e(payload.get('category') or '')}</small><br><small>{e(photo_note)}</small><div class="admin-edit-photo-preview">{photo_html}</div>"""
         actions=f'''<form method="post" action="/admin/v63/listing-edit/{e(row['id'])}" class="admin-inline-actions" data-admin-review-form><input name="note" maxlength=300 placeholder="سبب الرفض (اختياري)"><button type="submit" name="state" value="approved" class="btn-primary">اعتماد التعديل</button><button type="submit" name="state" value="rejected" class="btn-outline">رفض</button></form>'''

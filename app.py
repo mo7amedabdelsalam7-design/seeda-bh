@@ -63,6 +63,8 @@ MICROLESS_IMAGES_DIR = STATIC_DIR / "images" / "microless"
 MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 USED_UPLOADS_DIR = STATIC_DIR / "uploads" / "used"
 USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+LOGO_PATH = BASE_DIR / ("logo.webp" if (BASE_DIR / "logo.webp").is_file() else "logo.png")
+USED_WATERMARK_URL = "/logo.webp" if LOGO_PATH.suffix.lower() == ".webp" else "/logo.png"
 
 AIVI_IMAGE_PATH = STATIC_DIR / "aivi_bh.png"
 SOKO_IMAGE_PATH = STATIC_DIR / "soko_bh.png"
@@ -3681,7 +3683,21 @@ def build_notification_bell_html(user: Optional[dict]) -> str:
     '''
 
 
-NOTIFICATION_WIDGET_SCRIPT = r'''<script>(()=>{const bell=document.getElementById('seedaNoticeBell'),panel=document.getElementById('seedaNoticePanel'),badge=document.getElementById('seedaNoticeCount'),list=document.getElementById('seedaNoticeList'),wrap=document.getElementById('seedaNoticeWrap');if(!bell||!panel||!list)return;let busy=false;const icons={message:'💬',used_offer:'🤝',listing:'📦',price:'🎯',test:'🧪',system:'✨'};function badgeCount(n){const count=Math.max(0,Number(n)||0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;bell.classList.toggle('has-unread',count>0)}function render(items){list.replaceChildren();if(!items||!items.length){const p=document.createElement('p');p.className='muted notice-empty';p.textContent='ما عندك إشعارات جديدة';list.append(p);return}for(const item of items.slice(0,12)){const row=document.createElement('a');row.className='seeda-notice-item '+(!item.read_at?'unread':'');const icon=document.createElement('span');icon.className='seeda-notice-icon';icon.textContent=icons[item.kind]||'🔔';const copy=document.createElement('span');copy.className='seeda-notice-copy';const title=document.createElement('strong');title.textContent=item.title||'إشعار جديد';const body=document.createElement('small');body.textContent=item.body||'';const time=document.createElement('small');try{time.textContent=new Date(Number(item.created_at)*1000).toLocaleString('ar-BH',{dateStyle:'short',timeStyle:'short'})}catch{time.textContent=''}copy.append(title,body,time);row.append(icon,copy);const link=String(item.link||'');row.href=(link.startsWith('/')&&!link.startsWith('//'))?link:'/notifications';list.append(row)}}async function refresh(markSeen){if(busy)return;busy=true;try{const r=await fetch('/api/notifications',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();render(d.items||[]);badgeCount(d.unread||0);if(markSeen&&Number(d.unread||0)>0){const m=await fetch('/api/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(m.ok){badgeCount(0);list.querySelectorAll('.seeda-notice-item').forEach(row=>row.classList.remove('unread'))}}}catch{list.textContent='تعذر تحميل الإشعارات، جرّب مرة ثانية.'}finally{busy=false}}bell.addEventListener('click',async()=>{const open=panel.hidden;panel.hidden=!open;bell.setAttribute('aria-expanded',String(open));if(open)await refresh(true)});document.addEventListener('click',ev=>{if(!wrap.contains(ev.target)){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});refresh(false);})();</script>'''
+NOTIFICATION_WIDGET_SCRIPT = r'''<script>(()=>{
+const bell=document.getElementById('seedaNoticeBell'),panel=document.getElementById('seedaNoticePanel'),badge=document.getElementById('seedaNoticeCount'),list=document.getElementById('seedaNoticeList');
+if(!bell||!panel||!list)return;
+let busy=false;
+const icons={message:'💬',used_offer:'🤝',listing:'📦',price:'🎯',test:'🧪',system:'✨'};
+if(panel.parentElement!==document.body)document.body.append(panel);
+function placePanel(){const r=bell.getBoundingClientRect(),mobile=window.innerWidth<=640;panel.style.position='fixed';panel.style.zIndex='20040';panel.style.top=Math.max(8,Math.min(window.innerHeight-180,r.bottom+8))+'px';if(mobile){panel.style.left='8px';panel.style.right='8px';panel.style.width='auto'}else{panel.style.left='auto';panel.style.right=Math.max(8,window.innerWidth-r.right)+'px';panel.style.width='min(380px,calc(100vw - 24px))'}}
+function badgeCount(n){const count=Math.max(0,Number(n)||0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;bell.classList.toggle('has-unread',count>0)}
+function render(items){list.replaceChildren();if(!items||!items.length){const p=document.createElement('p');p.className='muted notice-empty';p.textContent='ما عندك إشعارات جديدة';list.append(p);return}for(const item of items.slice(0,12)){const row=document.createElement('a');row.className='seeda-notice-item '+(!item.read_at?'unread':'');const icon=document.createElement('span');icon.className='seeda-notice-icon';icon.textContent=icons[item.kind]||'🔔';const copy=document.createElement('span');copy.className='seeda-notice-copy';const title=document.createElement('strong');title.textContent=item.title||'إشعار جديد';const body=document.createElement('small');body.textContent=item.body||'';const time=document.createElement('small');try{time.textContent=new Date(Number(item.created_at)*1000).toLocaleString('ar-BH',{dateStyle:'short',timeStyle:'short'})}catch{time.textContent=''}copy.append(title,body,time);row.append(icon,copy);const link=String(item.link||'');row.href=(link.startsWith('/')&&!link.startsWith('//'))?link:'/notifications';list.append(row)}}
+async function refresh(markSeen){if(busy)return;busy=true;try{const r=await fetch('/api/notifications',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();const d=await r.json();render(d.items||[]);badgeCount(d.unread||0);if(markSeen&&Number(d.unread||0)>0){const m=await fetch('/api/notifications/read',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}'});if(m.ok){badgeCount(0);list.querySelectorAll('.seeda-notice-item').forEach(row=>row.classList.remove('unread'))}}}catch{list.textContent='تعذر تحميل الإشعارات، جرّب مرة ثانية.'}finally{busy=false}}
+function close(){panel.hidden=true;bell.setAttribute('aria-expanded','false')}
+bell.addEventListener('click',async ev=>{ev.preventDefault();ev.stopPropagation();const open=panel.hidden;if(open){placePanel();panel.hidden=false;bell.setAttribute('aria-expanded','true');await refresh(true)}else close()});
+panel.addEventListener('click',ev=>ev.stopPropagation());document.addEventListener('click',ev=>{if(!bell.contains(ev.target)&&!panel.contains(ev.target))close()});document.addEventListener('keydown',ev=>{if(ev.key==='Escape')close()});window.addEventListener('resize',()=>{if(!panel.hidden)placePanel()});window.addEventListener('scroll',()=>{if(!panel.hidden)placePanel()},{passive:true});refresh(false);
+})();</script>'''
+
 
 
 
@@ -3760,6 +3776,36 @@ def _parse_images_json(raw: Any) -> list[str]:
     return []
 
 
+def _watermark_used_image_bytes(raw_bytes: bytes) -> bytes:
+    """Burn a small Seeda logo into the lower-right corner of every used-market upload."""
+    if Image is None or not LOGO_PATH.is_file():
+        return raw_bytes
+    try:
+        with Image.open(BytesIO(raw_bytes)) as source:
+            if ImageOps is not None:
+                source = ImageOps.exif_transpose(source)
+            base = source.convert("RGBA")
+        with Image.open(LOGO_PATH) as mark_source:
+            mark = mark_source.convert("RGBA")
+        target_w = max(48, int(base.width * 0.12))
+        target_h = max(48, int(base.height * 0.12))
+        mark.thumbnail((target_w, target_h), Image.Resampling.LANCZOS)
+        alpha = mark.getchannel("A").point(lambda value: int(value * 0.92))
+        mark.putalpha(alpha)
+        margin = max(8, int(min(base.size) * 0.025))
+        base.alpha_composite(mark, (max(0, base.width - mark.width - margin), max(0, base.height - mark.height - margin)))
+        output = BytesIO()
+        base.convert("RGB").save(output, format="WEBP", quality=86, method=5)
+        return output.getvalue()
+    except Exception:
+        return raw_bytes
+
+
+def used_watermark_html(small: bool = False) -> str:
+    size_class = " is-small" if small else ""
+    return f'<img class="used-photo-watermark{size_class}" src="{USED_WATERMARK_URL}" alt="صيدة" aria-hidden="true" loading="lazy">'
+
+
 def _delete_used_image_files(images_raw: Any) -> None:
     for img_url in _parse_images_json(images_raw):
         if not img_url.startswith("/static/uploads/used/"):
@@ -3795,8 +3841,10 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
                 quality=82,
                 max_width=1280,
             )
-            out_name = f"{uid}.{ext}"
-            (USED_UPLOADS_DIR / out_name).write_bytes(compressed_bytes)
+            final_bytes = _watermark_used_image_bytes(compressed_bytes)
+            clean_ext = str(ext or "webp").lower().lstrip(".")
+            out_name = f"{uid}.webp" if final_bytes != compressed_bytes or clean_ext == "webp" else f"{uid}.{clean_ext}"
+            (USED_UPLOADS_DIR / out_name).write_bytes(final_bytes)
             return f"/static/uploads/used/{out_name}"
         except Exception:
             pass
@@ -3817,13 +3865,22 @@ def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
                 max_dim = 1280
                 if max(im.size) > max_dim:
                     im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                temp = BytesIO()
+                im.save(temp, format="WEBP", quality=84, method=5)
+                final_bytes = _watermark_used_image_bytes(temp.getvalue())
                 out_name = f"{uid}.webp"
                 out_path = USED_UPLOADS_DIR / out_name
-                im.save(out_path, format="WEBP", quality=82, method=4)
+                out_path.write_bytes(final_bytes)
                 return f"/static/uploads/used/{out_name}"
         except Exception:
             pass
 
+    if Image is not None and LOGO_PATH.is_file():
+        final_bytes = _watermark_used_image_bytes(raw_bytes)
+        if final_bytes != raw_bytes:
+            out_name = f"{uid}.webp"
+            (USED_UPLOADS_DIR / out_name).write_bytes(final_bytes)
+            return f"/static/uploads/used/{out_name}"
     safe_ext = ext_orig if ext_orig in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
     out_name = f"{uid}{safe_ext}"
     (USED_UPLOADS_DIR / out_name).write_bytes(raw_bytes)
@@ -4020,11 +4077,15 @@ def img_proxy(url: str = Query(..., min_length=5)):
 
 
 @app.get("/favicon.ico", include_in_schema=False)
+def favicon_ico():
+    if LOGO_PATH.exists():
+        media = "image/png" if LOGO_PATH.suffix.lower() == ".png" else "image/webp"
+        return FileResponse(str(LOGO_PATH), media_type=media)
+    return Response(status_code=404)
+
+
 @app.get("/favicon.svg", include_in_schema=False)
-def favicon():
-    logo_path = BASE_DIR / "logo.png"
-    if logo_path.exists():
-        return FileResponse(str(logo_path), media_type="image/png")
+def favicon_svg():
     svg = r"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
       <rect width="64" height="64" rx="16" fill="#CE1126"/>
       <path d="M0 0 H22 L34 10.6 L22 21.3 L34 32 L22 42.6 L34 53.3 L22 64 H0 Z" fill="#FFFFFF"/>
@@ -4035,11 +4096,12 @@ def favicon():
 
 
 @app.get("/logo.png", include_in_schema=False)
+@app.get("/logo.webp", include_in_schema=False)
 def serve_logo():
-    logo_path = BASE_DIR / "logo.png"
-    if logo_path.exists():
-        return FileResponse(str(logo_path), media_type="image/png")
-    return Response(status_code=404)
+    if not LOGO_PATH.exists():
+        return Response(status_code=404)
+    media = "image/png" if LOGO_PATH.suffix.lower() == ".png" else "image/webp"
+    return FileResponse(str(LOGO_PATH), media_type=media, headers={"Cache-Control": "public, max-age=86400"})
 
 
 def normalize_search_text(value: Any) -> str:
@@ -4737,9 +4799,9 @@ def render_layout(
     extra_script: str = "",
     user: Optional[dict] = None,
 ) -> str:
-    has_custom_logo = (BASE_DIR / "logo.png").exists()
+    has_custom_logo = LOGO_PATH.exists()
     logo_visual = (
-        '<img src="/logo.png" alt="صيدة" class="brand-logo-img" />'
+        f'<img src="{USED_WATERMARK_URL}" alt="صيدة" class="brand-logo-img" />'
         if has_custom_logo
         else r"""
         <div class="bahrain-chili-mark" aria-hidden="true">
@@ -4770,7 +4832,7 @@ def render_layout(
 <html lang="ar-BH" dir="rtl" data-theme="dark">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>{html.escape(page_title)} | صيدة 🎯</title>
     {sf.seo_head(active_nav, page_title)}
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -6399,14 +6461,6 @@ def render_layout(
             }}, true);
         }}
         enableDragScroll('navActionsStrip');
-        // Keep the page at its designed scale on touch devices; preserve normal one-finger scrolling.
-        ['gesturestart','gesturechange','gestureend'].forEach(type=>document.addEventListener(type,ev=>ev.preventDefault(),{{passive:false,capture:true}}));
-        document.addEventListener('touchstart',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
-        document.addEventListener('touchmove',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
-        let seedaLastTouchEnd=0;
-        document.addEventListener('touchend',ev=>{{const now=Date.now();if(now-seedaLastTouchEnd<330&&!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();seedaLastTouchEnd=now;}},{{passive:false,capture:true}});
-        document.addEventListener('dblclick',ev=>{{if(!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();}},true);
-
         function getDecimalsByStore(storeKey) {{
             return ['noon_bh', 'namshi_bh', 'virgin_bh', 'jarir_bh', 'ourshopee_bh'].includes(storeKey) ? 2 : 3;
         }}
@@ -6667,9 +6721,9 @@ def render_layout(
 @app.get("/", response_class=HTMLResponse)
 def page_home(request: Request):
     user = get_current_user(request)
-    has_custom_logo = (BASE_DIR / "logo.png").exists()
+    has_custom_logo = LOGO_PATH.exists()
     orb_logo_html = (
-        '<img src="/logo.png" alt="صيدة" class="seeda-orb-img" />'
+        f'<img src="{USED_WATERMARK_URL}" alt="صيدة" class="seeda-orb-img" />'
         if has_custom_logo
         else r"""
         <svg viewBox="0 0 64 64" class="seeda-orb-svg" aria-hidden="true">
@@ -7222,10 +7276,10 @@ def page_used_market(request: Request):
 
             return `
                 <article class="deal-card">
-                    <a href="/used/${item.id}" class="deal-thumb" style="background:var(--bg-input);">
+                    <a href="/used/${item.id}" class="deal-thumb used-card-media" style="background:var(--bg-input);">
                         <div class="badges-top-right">${condBadge}${negBadge}</div>
                         <span class="badge-store">📍 ${escapeHtml(item.area)}</span>
-                        <img src="${escapeHtml(item.cover_image)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='/favicon.svg'" />
+                        <span class="used-photo-wrap"><img src="${escapeHtml(item.cover_image)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='/favicon.svg'" /><img class="used-photo-watermark" src="/logo.webp" alt="صيدة" aria-hidden="true" /></span>
                     </a>
                     <div class="deal-body">
                         <div class="deal-cat">${escapeHtml(item.category)} • ${escapeHtml(item.posted_ago)}</div>
@@ -7564,7 +7618,7 @@ def page_my_used(request: Request, submitted: int = 0):
             parts.append(f"""
                 <article class="wishlist-card">
                     <div style="display:flex; gap:12px; align-items:center;">
-                        <img src="{html.escape(cover)}" style="width:74px; height:74px; object-fit:cover; border-radius:12px; background:#fff; flex-shrink:0;" onerror="this.src='/favicon.svg'" />
+                        <span class="used-photo-wrap" style="width:74px;height:74px;flex:0 0 74px;border-radius:12px;background:#fff;"><img src="{html.escape(cover)}" style="width:74px;height:74px;object-fit:cover;border-radius:12px;background:#fff;" onerror="this.src='/favicon.svg'" />{used_watermark_html(True)}</span>
                         <div style="min-width:0; flex:1;">
                             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:5px;">
                                 <span class="{st_cls}">{st_label}</span>
@@ -7638,12 +7692,19 @@ def page_used_detail(listing_id: int, request: Request):
         body = '<div class="wishlist-empty"><h1>هالإعلان قيد المراجعة حالياً</h1><a href="/used" class="btn-primary" style="margin-top:14px;">تصفح الإعلانات المعتمدة</a></div>'
         return render_layout("إعلان قيد المراجعة", "used", body, user=user)
 
-    imgs = _parse_images_json(row.get("images_json"))
+    imgs = [im for im in _parse_images_json(row.get("images_json")) if str(im).startswith("/static/uploads/used/")]
     main_img = imgs[0] if imgs else "/favicon.svg"
     thumbs_html = "".join(
-        f'<img src="{html.escape(im)}" onclick="document.getElementById(\'mainUsedImg\').src=this.src" style="width:68px;height:68px;object-fit:cover;border-radius:10px;cursor:pointer;border:2px solid var(--border-color);background:#fff;" onerror="this.src=\'/favicon.svg\'" />'
-        for im in imgs
+        f'<button type="button" data-used-thumb="{i}" aria-label="عرض الصورة {i+1}" aria-current="{"true" if i == 0 else "false"}"><img src="{html.escape(im)}" alt="صورة {i+1}" loading="lazy" onerror="this.src=\'/favicon.svg\'" />{used_watermark_html(True)}</button>'
+        for i, im in enumerate(imgs)
     )
+    gallery_json = json.dumps(imgs, ensure_ascii=False).replace("<", "\\u003c")
+    gallery_script = f'''<script>(()=>{{const images={gallery_json};if(!images.length)return;const $=id=>document.getElementById(id),main=$('mainUsedImg'),modal=$('usedGalleryModal'),viewer=$('usedGalleryImage'),count=$('usedGalleryCount'),thumbs=[...document.querySelectorAll('[data-used-thumb]')];if(modal.parentElement!==document.body)document.body.append(modal);let index=0,zoomed=false,startX=0,startY=0,pinchStart=0;function select(i){{index=(i+images.length)%images.length;main.src=images[index];viewer.src=images[index];count.textContent=(index+1)+' / '+images.length;thumbs.forEach((b,n)=>b.setAttribute('aria-current',String(n===index)));zoomed=false;viewer.classList.remove('is-zoomed')}}function open(i=0){{select(i);modal.hidden=false;document.body.style.overflow='hidden';$('usedGalleryClose').focus()}}function close(){{modal.hidden=true;document.body.style.overflow='';}}function zoom(){{zoomed=!zoomed;viewer.classList.toggle('is-zoomed',zoomed);$('usedGalleryZoom').textContent=zoomed?'تصغير':'تكبير'}}$('mainUsedImg').addEventListener('click',()=>open(index));const mainBox=main.closest('.used-detail-main-image');mainBox?.addEventListener('keydown',ev=>{{if(ev.key==='Enter'||ev.key===' '){{ev.preventDefault();open(index)}}}});thumbs.forEach(b=>b.addEventListener('click',()=>select(Number(b.dataset.usedThumb))));$('usedGalleryClose').addEventListener('click',close);$('usedGalleryPrev').addEventListener('click',()=>select(index-1));$('usedGalleryNext').addEventListener('click',()=>select(index+1));$('usedGalleryZoom').addEventListener('click',zoom);viewer.addEventListener('dblclick',zoom);document.addEventListener('keydown',ev=>{{if(modal.hidden)return;if(ev.key==='Escape')close();if(ev.key==='ArrowRight')select(index-1);if(ev.key==='ArrowLeft')select(index+1)}});modal.addEventListener('pointerdown',ev=>{{startX=ev.clientX;startY=ev.clientY}});modal.addEventListener('pointerup',ev=>{{const dx=ev.clientX-startX,dy=ev.clientY-startY;if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy))select(index+(dx<0?1:-1))}});viewer.addEventListener('touchstart',ev=>{{if(ev.touches.length===2){{const a=ev.touches[0],b=ev.touches[1];pinchStart=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)}}}},{{passive:true}});viewer.addEventListener('touchmove',ev=>{{if(ev.touches.length===2&&pinchStart){{const a=ev.touches[0],b=ev.touches[1],dist=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(dist>pinchStart*1.15&&!zoomed)zoom();else if(dist<pinchStart*.85&&zoomed)zoom();pinchStart=dist}}}},{{passive:true}});select(0)}})();</script>'''
+    gallery_modal = f'''<div id="usedGalleryModal" class="used-gallery-modal" role="dialog" aria-modal="true" aria-label="معرض صور المنتج" hidden>
+        <div class="used-gallery-toolbar"><button type="button" id="usedGalleryClose" aria-label="إغلاق المعرض">✕ إغلاق</button><span class="used-gallery-count" id="usedGalleryCount">1 / {len(imgs)}</span><button type="button" id="usedGalleryZoom">تكبير</button></div>
+        <div class="used-gallery-stage"><img id="usedGalleryImage" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or 'صورة المنتج'))}" />{used_watermark_html()}</div>
+        <div class="used-gallery-nav"><button type="button" id="usedGalleryPrev">السابق ←</button><button type="button" id="usedGalleryNext">التالي →</button></div>
+    </div>'''
 
     p_fmt = f"{float(row.get('price') or 0):.3f}".rstrip("0").rstrip(".")
     if "." not in p_fmt:
@@ -7665,10 +7726,12 @@ def page_used_detail(listing_id: int, request: Request):
     {sold_banner}
     <section class="used-detail-layout">
         <div class="used-detail-gallery">
-            <div class="used-detail-main-image">
+            <div class="used-detail-main-image" role="button" tabindex="0" aria-label="افتح معرض صور المنتج">
                 <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" onerror="this.src='/favicon.svg'" />
+                {used_watermark_html()}
             </div>
             <div class="used-detail-thumbnails">{thumbs_html}</div>
+            {gallery_modal}
         </div>
 
         <div class="used-detail-info">
@@ -7704,7 +7767,7 @@ def page_used_detail(listing_id: int, request: Request):
     {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
     {sf.used_report_control(listing_id, user, is_owner, row)}
     """
-    return render_layout(str(row.get("title") or "تفاصيل إعلان مستعمل"), "used", body, user=user)
+    return render_layout(str(row.get("title") or "تفاصيل إعلان مستعمل"), "used", body, extra_script=gallery_script, user=user)
 
 
 @app.get("/wishlist", response_class=HTMLResponse)
