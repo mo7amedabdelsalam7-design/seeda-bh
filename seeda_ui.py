@@ -631,3 +631,204 @@ CSS += r'''<style id="seeda-v72-iphone-horizontal-fix">
 }
 </style>
 '''
+
+
+CSS += r"""
+<style id="seeda-v73-hard-lock-mobile-viewport">
+/* SEEDA V7.3 — lock the page to the phone viewport; no horizontal page drag. */
+html {
+  width:100% !important;
+  max-width:100% !important;
+  overflow-x:hidden !important;
+  overscroll-behavior-x:none !important;
+  scroll-behavior:auto;
+}
+body {
+  position:relative !important;
+  inset-inline:0 !important;
+  width:100% !important;
+  min-width:0 !important;
+  max-width:100% !important;
+  margin-inline:0 !important;
+  overflow-x:hidden !important;
+  overscroll-behavior-x:none !important;
+  touch-action:pan-y pinch-zoom !important;
+  background-color:var(--bg-main) !important;
+  background-image:none !important;
+  background-attachment:scroll !important;
+}
+@supports (-webkit-touch-callout:none) {
+  html, body {
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    overflow-x:hidden !important;
+    overscroll-behavior-x:none !important;
+    touch-action:pan-y pinch-zoom !important;
+  }
+}
+@media (max-width:768px) {
+  html, body {
+    width:100% !important;
+    max-width:100% !important;
+    overflow-x:hidden !important;
+    overscroll-behavior-x:none !important;
+    touch-action:pan-y pinch-zoom !important;
+  }
+  body {
+    min-width:0 !important;
+    background:var(--bg-main) !important;
+    background-image:none !important;
+    background-attachment:scroll !important;
+  }
+  body::before, body::after,
+  .hero-box::before, .hero-box::after,
+  .hero-showcase::before, .hero-showcase::after,
+  .navbar::before, .navbar::after {
+    content:none !important;
+    display:none !important;
+    animation:none !important;
+    filter:none !important;
+    -webkit-filter:none !important;
+    pointer-events:none !important;
+  }
+  body > *, main, main.container, .container, .navbar, .navbar-inner,
+  .hero-box, .hero-showcase, .admin-dashboard, .admin-tab-panel {
+    box-sizing:border-box !important;
+    min-width:0 !important;
+    max-width:100% !important;
+  }
+  main.container, main, .container {
+    width:100% !important;
+    margin-inline:0 !important;
+    overflow-x:hidden !important;
+  }
+  .container {
+    padding-inline:12px !important;
+  }
+  .navbar {
+    width:100% !important;
+    max-width:100% !important;
+    overflow-x:hidden !important;
+    -webkit-backdrop-filter:none !important;
+    backdrop-filter:none !important;
+    background:var(--bg-surface) !important;
+    background-image:none !important;
+    transform:none !important;
+  }
+  .navbar-inner {
+    display:flex !important;
+    flex-direction:column !important;
+    align-items:stretch !important;
+    justify-content:flex-start !important;
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    gap:7px !important;
+    padding:8px 10px !important;
+    overflow:hidden !important;
+  }
+  .navbar-inner > .brand-link {
+    flex:0 1 auto !important;
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+  }
+  /* The old action strip explicitly enabled pan-x and overflow-x:auto.
+     It now wraps into rows instead of moving the viewport sideways. */
+  #navActionsStrip.nav-actions, .nav-actions {
+    display:flex !important;
+    flex:0 1 auto !important;
+    flex-wrap:wrap !important;
+    align-items:center !important;
+    justify-content:flex-start !important;
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    height:auto !important;
+    max-height:none !important;
+    overflow-x:hidden !important;
+    overflow-y:visible !important;
+    white-space:normal !important;
+    gap:5px !important;
+    padding:2px 0 !important;
+    touch-action:pan-y pinch-zoom !important;
+    overscroll-behavior-x:none !important;
+    scroll-snap-type:none !important;
+    cursor:default !important;
+  }
+  #navActionsStrip.nav-actions > *, .nav-actions > * {
+    flex:0 1 auto !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    white-space:normal !important;
+    scroll-snap-align:none !important;
+  }
+  #navActionsStrip .nav-action-btn,
+  #navActionsStrip .theme-btn,
+  #navActionsStrip #seedaInstall,
+  #navActionsStrip .seeda-notice-bell,
+  #navActionsStrip .nav-user-chip {
+    min-width:0 !important;
+    max-width:100% !important;
+    flex:0 1 auto !important;
+    white-space:normal !important;
+  }
+  .nav-search {
+    grid-area:auto !important;
+    order:initial !important;
+    flex:0 1 auto !important;
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+  }
+  .nav-search input {
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+  }
+  /* Navigation links also used to be a horizontal swipe strip. */
+  .nav-links {
+    grid-area:auto !important;
+    display:flex !important;
+    flex:0 1 auto !important;
+    flex-wrap:wrap !important;
+    align-items:stretch !important;
+    justify-content:flex-start !important;
+    width:100% !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    overflow-x:hidden !important;
+    overflow-y:visible !important;
+    gap:5px !important;
+    padding:3px 0 !important;
+    touch-action:pan-y pinch-zoom !important;
+    overscroll-behavior-x:none !important;
+    scroll-snap-type:none !important;
+  }
+  .nav-link {
+    flex:0 1 auto !important;
+    min-width:0 !important;
+    max-width:100% !important;
+    padding:6px 8px !important;
+    font-size:.72rem !important;
+    line-height:1.35 !important;
+    white-space:normal !important;
+    overflow-wrap:anywhere !important;
+    text-align:center !important;
+  }
+  /* Keep decorative shadows/glows inside the card instead of beyond the screen. */
+  .hero-box {
+    width:100% !important;
+    max-width:100% !important;
+    min-width:0 !important;
+    overflow:hidden !important;
+    background:var(--bg-surface) !important;
+    background-image:linear-gradient(135deg,rgba(206,17,38,.09),var(--bg-surface) 72%) !important;
+  }
+  img, video, canvas, iframe, svg {
+    max-width:100%;
+  }
+}
+</style>
+"""
