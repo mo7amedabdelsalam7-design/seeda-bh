@@ -5,8 +5,6 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
-import re
-import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg2
@@ -97,8 +95,16 @@ class DBCursor:
             return sql.replace("?", "%s")
         return sql
 
-    def execute(self, sql: str, params=()):
-        self.cur.execute(self._adapt_sql(sql), params)
+    def execute(self, sql: str, params=None):
+        # Adapt question-mark placeholders only when parameters are supplied.
+        # Passing an empty tuple to psycopg2 makes literal percent signs in SQL
+        # look like formatting placeholders and can raise:
+        # IndexError: tuple index out of range.
+        # It can also corrupt a literal question-mark operator in parameterless SQL.
+        if params:
+            self.cur.execute(self._adapt_sql(sql), params)
+        else:
+            self.cur.execute(sql)
         return self
 
     @property
@@ -152,10 +158,6 @@ def init_auth_tables():
         """)
         cur.execute("ALTER TABLE users ALTER COLUMN google_id DROP NOT NULL")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT")
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS device_type TEXT")
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS device_os TEXT")
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS device_browser TEXT")
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at DOUBLE PRECISION")
         cur.execute("""
             DO $$
             BEGIN
@@ -194,9 +196,6 @@ def init_auth_tables():
         cols = {r["name"] for r in cur.fetchall()}
         if "password_hash" not in cols:
             cur.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
-        for name, kind in (("device_type", "TEXT"), ("device_os", "TEXT"), ("device_browser", "TEXT"), ("last_seen_at", "REAL")):
-            if name not in cols:
-                cur.execute(f"ALTER TABLE users ADD COLUMN {name} {kind}")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS saved_deals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -311,54 +310,6 @@ def authenticate_local_user(email: str, password: str) -> tuple[bool, str, int |
     return True, "تم تسجيل الدخول بنجاح!", user_row["id"]
 
 
-def _device_facts(user_agent: str) -> dict[str, str]:
-    ua = str(user_agent or "")[:500]
-    low = ua.lower()
-    if "ipad" in low:
-        device = "iPad"
-    elif "iphone" in low or "ipod" in low:
-        device = "iPhone"
-    elif "android" in low:
-        device = "Android"
-    elif "windows" in low:
-        device = "Windows PC"
-    elif "macintosh" in low or "mac os" in low:
-        device = "Mac"
-    elif "linux" in low:
-        device = "Linux PC"
-    else:
-        device = "Other"
-    if "iphone" in low or "ipad" in low or "ipod" in low:
-        match = re.search(r"OS ([0-9_]+)", ua)
-        os_name = "iOS" + (" " + match.group(1).replace("_", ".") if match else "")
-    elif "android" in low:
-        match = re.search(r"Android ([0-9.]+)", ua, re.I)
-        os_name = "Android" + (" " + match.group(1) if match else "")
-    elif "windows nt" in low:
-        match = re.search(r"Windows NT ([0-9.]+)", ua, re.I)
-        os_name = "Windows" + (" " + match.group(1) if match else "")
-    elif "mac os" in low or "macintosh" in low:
-        match = re.search(r"Mac OS X ([0-9_]+)", ua, re.I)
-        os_name = "macOS" + (" " + match.group(1).replace("_", ".") if match else "")
-    elif "linux" in low:
-        os_name = "Linux"
-    else:
-        os_name = "غير معروف"
-    if "edg/" in low:
-        browser = "Edge"
-    elif "opr/" in low or "opera" in low:
-        browser = "Opera"
-    elif "firefox/" in low or "fxios/" in low:
-        browser = "Firefox"
-    elif "crios/" in low or "chrome/" in low:
-        browser = "Chrome"
-    elif "safari/" in low:
-        browser = "Safari"
-    else:
-        browser = "متصفح آخر"
-    return {"device_type": device, "device_os": os_name, "device_browser": browser}
-
-
 def get_current_user(request: Request):
     user_id = request.session.get("user_id")
     if not user_id:
@@ -366,25 +317,11 @@ def get_current_user(request: Request):
     conn = get_db()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT id, email, name, picture, COALESCE(is_banned,0) AS is_banned, ban_reason, device_type, device_os, device_browser, last_seen_at FROM users WHERE id = ?", (user_id,))
-        row = cur.fetchone()
-    except Exception:
         cur.execute("SELECT id, email, name, picture, COALESCE(is_banned,0) AS is_banned, ban_reason FROM users WHERE id = ?", (user_id,))
         row = cur.fetchone()
-    if row and not int(row.get('is_banned') or 0):
-        facts = _device_facts(request.headers.get("user-agent", ""))
-        now = time.time()
-        last_seen = float(row.get("last_seen_at") or 0)
-        changed = any(str(row.get(k) or "") != v for k, v in facts.items())
-        if changed or now - last_seen >= 300:
-            try:
-                cur.execute("UPDATE users SET device_type=?,device_os=?,device_browser=?,last_seen_at=? WHERE id=?",
-                            (facts["device_type"], facts["device_os"], facts["device_browser"], now, user_id))
-                conn.commit()
-                row.update(facts)
-                row["last_seen_at"] = now
-            except Exception:
-                pass
+    except Exception:
+        cur.execute("SELECT id, email, name, picture FROM users WHERE id = ?", (user_id,))
+        row = cur.fetchone()
     conn.close()
     if row and int(row.get('is_banned') or 0):
         request.session.clear()
