@@ -96,15 +96,14 @@ class DBCursor:
         return sql
 
     def execute(self, sql: str, params=None):
-        # Adapt question-mark placeholders only when parameters are supplied.
-        # Passing an empty tuple to psycopg2 makes literal percent signs in SQL
-        # look like formatting placeholders and can raise:
-        # IndexError: tuple index out of range.
-        # It can also corrupt a literal question-mark operator in parameterless SQL.
-        if params:
-            self.cur.execute(self._adapt_sql(sql), params)
+        adapted = self._adapt_sql(sql)
+        # psycopg2 treats percent signs in SQL as interpolation markers when a
+        # parameter tuple is supplied. Do not pass an empty tuple for statements
+        # that have no bind parameters (common in the admin dashboard).
+        if params is None or params == () or params == []:
+            self.cur.execute(adapted)
         else:
-            self.cur.execute(sql)
+            self.cur.execute(adapted, params)
         return self
 
     @property

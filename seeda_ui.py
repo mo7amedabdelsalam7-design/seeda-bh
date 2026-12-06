@@ -49,7 +49,7 @@ def footer(logo, channel, escape):
     <div class="footer-bottom"><div>© 2026 صيدة — مملكة البحرين • BHD</div><nav class="seeda-footer-links" aria-label="معلومات صيدة"><a href="/privacy">سياسة الخصوصية</a><a href="/terms">شروط الاستخدام</a><a href="/disclaimer">إخلاء المسؤولية</a><a href="/feedback">تواصل ويانا</a></nav></div></div></footer>'''
 
 ABOUT=[('شنو صيدة؟','صيدة منصة لمتابعة العروض ومقارنة الأسعار في مملكة البحرين. نجمع قراءات الأسعار من المتاجر ونرتبها لك عشان تختار الأنسب، من غير ما تلف على كل متجر بروحك.'),('شلون نعرف إذا الصيدة تسوى؟','نقارن السعر المرصود بالقراءات السابقة عند توفرها. مؤشر الصيدة يساعدك تفهم تاريخ السعر، لكن مو ضمان إن كل خصم حقيقي أو إن السعر ما بيتغير.'),('خلّ صيدة تراقب عنك','من <a href="/targets">الاستهداف</a> تقدر تحفظ رابط منتج وتحدد السعر اللي تبيه، وتربط حسابك بتيليجرام عشان يوصلك تنبيه لما يتحقق الشرط في فحص ناجح.'),('سوق المستعمل','تقدر تعرض أغراضك أو تدور على مستعمل، وتقدم عروض أسعار حسب الإعلان. اتفق مع البائع وعاين الغرض قبل الدفع؛ صيدة مو طرف في البيع.'),('رفيجك الذكي','صيدة AI يساعدك في التسوق والأسئلة العامة. يعتمد على Gemini وبيانات الكتالوج المتاحة، وقد يخطئ أو يستخدم بيانات مو حديثة. راجع مواصفات المنتج والسعر عند المتجر.'),('نبي نسمع منك','عندك اقتراح، متجر تبي نضيفه أو مشكلة صادفتك؟ <a href="/feedback">قول لنا رايك من هني</a>.')]
-PRIVACY=[('نطاق السياسة','توضح هذي السياسة طريقة التعامل مع البيانات عند استخدام صيدة البحرين ومزاياها، بما فيها تطبيق الموقع القابل للتثبيت. مواقع المتاجر وخدمات الطرف الثالث لها سياسات خاصة فيها.'),('البيانات اللي نعالجها','بيانات الحساب وتسجيل الدخول، بيانات المفضلة والاستهداف وسجل الأسعار والإشعارات، ارتباط تيليجرام إذا فعّلته، وإعلانات المستعمل وعروض الأسعار والبلاغات والملاحظات التي ترسلها. قد تسجل الاستضافة معلومات تقنية عن الطلبات والأخطاء لأغراض التشغيل والأمان.'),('ليش نحتاج البيانات؟','لتشغيل الحساب، حفظ اختياراتك، مراقبة المنتجات، توصيل التنبيهات، إدارة إعلانات المستعمل، استقبال ملاحظاتك وتحسين الخدمة وحمايتها من إساءة الاستخدام.'),('تسجيل الدخول والتخزين','تستخدم صيدة جلسات تسجيل الدخول وملفات تعريف الارتباط اللازمة لها، والتخزين المحلي لاختيار المظهر وبعض وظائف الواجهة. قد يستخدم تسجيل الدخول بجوجل بيانات الحساب المصرح بها. يمكن التحكم في الكوكيز من إعدادات المتصفح، لكن بعض الخدمات قد تتوقف.'),('صيدة AI وGemini','تُرسل رسائل المحادثة والسياق اللازم ونتائج البحث ذات الصلة إلى Google Gemini لتوليد الرد. في الباقة المجانية قد تستخدم Google المحتوى لتحسين خدماتها وفق <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">شروط Gemini</a>. لا ترسل أرقام بطاقات أو كلمات مرور أو بيانات شخصية أو حساسة في الشات. صيدة لا تحفظ نص المحادثة في قاعدة بياناتها في الإصدار الحالي، لكنها تحفظ عدادات الاستخدام.'),('تيليجرام والإشعارات','إذا ربطت حساب تيليجرام، نستخدم معرّف المحادثة المرتبط لإرسال التنبيهات المطلوبة. تقدر تفصل الربط من <a href="/targets">صفحة الاستهداف</a>، وتوقف مراقبة المنتجات أو تحذفها. فصل الربط لا يحذف الرسائل القديمة من تيليجرام.'),('الإعلانات والملاحظات','قد تظهر معلومات إعلان المستعمل والصور ووسيلة التواصل التي تختارها للزوار حسب إعدادات الإعلان. لا تضع بيانات لا تبي تعرضها للغير. ملاحظاتك تُحفظ للإدارة وليست منشورات عامة.'),('مزودو الخدمات ونقل البيانات','تستخدم الخدمة مزودي استضافة وقواعد بيانات وخدمات تسجيل دخول وذكاء اصطناعي وإشعارات، وقد تتم معالجة البيانات خارج البحرين. روابط المتاجر قد تنقلك لخدمات مستقلة، وقد تكون بعض الروابط روابط تسويق بالعمولة إذا كان ذلك مفعلاً. تتم مراجعة ترتيبات المعالجة والنقل بحسب المتطلبات القانونية المنطبقة.'),('الاحتفاظ والأمان','تُحفظ البيانات بحسب الحاجة لتشغيل الخدمة والالتزامات القانونية والأمنية. لم يُحدد في هذه النسخة جدول معلن لمدد الاحتفاظ لكل نوع من البيانات. نستخدم وسائل حماية مناسبة للتشغيل، لكن لا توجد خدمة إلكترونية خالية من المخاطر.'),('حقوقك والتواصل','تقدر تطلب الوصول لبياناتك أو تصحيحها أو حذفها أو الاعتراض على معالجتها حسب الحقوق والقيود القانونية المنطبقة. ارسل طلبك من <a href="/feedback">رايك يهمنا</a> واختر «خصوصية وحساب». قد نحتاج للتحقق من هويتك قبل المعالجة؛ لا تضع كلمة المرور في الطلب. يمكن الرجوع إلى <a href="https://www.pdp.gov.bh/" target="_blank" rel="noopener noreferrer">جهة حماية البيانات الشخصية في البحرين</a>.'),('تحديث السياسة','قد تتغير السياسة مع تطوير الخدمة. سيتم تعديل تاريخ آخر تحديث عند نشر تغييرات جوهرية.')]
+PRIVACY=[('نطاق السياسة','توضح هذي السياسة طريقة التعامل مع البيانات عند استخدام صيدة البحرين ومزاياها، بما فيها تطبيق الموقع القابل للتثبيت. مواقع المتاجر وخدمات الطرف الثالث لها سياسات خاصة فيها.'),('البيانات اللي نعالجها','بيانات الحساب وتسجيل الدخول، بيانات المفضلة والاستهداف وسجل الأسعار والإشعارات، ارتباط تيليجرام إذا فعّلته، وإعلانات المستعمل وعروض الأسعار والبلاغات والملاحظات التي ترسلها. ولتحسين التوافق وتجربة الاستخدام، قد نسجل معرّف زيارة عشوائياً في متصفحك ونوع الجهاز ونظام التشغيل والمتصفح، وهل فتحت صيدة كتطبيق مثبت أو من المتصفح، وعدد الصفحات وآخر نشاط؛ لا تحفظ لوحة الأجهزة عنوان IP. وقد تسجل الاستضافة معلومات تقنية عن الطلبات والأخطاء لأغراض التشغيل والأمان.'),('ليش نحتاج البيانات؟','لتشغيل الحساب، حفظ اختياراتك، مراقبة المنتجات، توصيل التنبيهات، إدارة إعلانات المستعمل، استقبال ملاحظاتك وتحسين الخدمة وحمايتها من إساءة الاستخدام.'),('تسجيل الدخول والتخزين','تستخدم صيدة جلسات تسجيل الدخول وملفات تعريف الارتباط اللازمة لها، والتخزين المحلي لاختيار المظهر وبعض وظائف الواجهة. قد يستخدم تسجيل الدخول بجوجل بيانات الحساب المصرح بها. يمكن التحكم في الكوكيز من إعدادات المتصفح، لكن بعض الخدمات قد تتوقف.'),('صيدة AI وGemini','تُرسل رسائل المحادثة والسياق اللازم ونتائج البحث ذات الصلة إلى Google Gemini لتوليد الرد. في الباقة المجانية قد تستخدم Google المحتوى لتحسين خدماتها وفق <a href="https://ai.google.dev/gemini-api/terms" rel="noopener noreferrer" target="_blank">شروط Gemini</a>. لا ترسل أرقام بطاقات أو كلمات مرور أو بيانات شخصية أو حساسة في الشات. صيدة لا تحفظ نص المحادثة في قاعدة بياناتها في الإصدار الحالي، لكنها تحفظ عدادات الاستخدام.'),('تيليجرام والإشعارات','إذا ربطت حساب تيليجرام، نستخدم معرّف المحادثة المرتبط لإرسال التنبيهات المطلوبة. تقدر تفصل الربط من <a href="/targets">صفحة الاستهداف</a>، وتوقف مراقبة المنتجات أو تحذفها. فصل الربط لا يحذف الرسائل القديمة من تيليجرام.'),('الإعلانات والملاحظات','قد تظهر معلومات إعلان المستعمل والصور ووسيلة التواصل التي تختارها للزوار حسب إعدادات الإعلان. لا تضع بيانات لا تبي تعرضها للغير. ملاحظاتك تُحفظ للإدارة وليست منشورات عامة.'),('مزودو الخدمات ونقل البيانات','تستخدم الخدمة مزودي استضافة وقواعد بيانات وخدمات تسجيل دخول وذكاء اصطناعي وإشعارات، وقد تتم معالجة البيانات خارج البحرين. روابط المتاجر قد تنقلك لخدمات مستقلة، وقد تكون بعض الروابط روابط تسويق بالعمولة إذا كان ذلك مفعلاً. تتم مراجعة ترتيبات المعالجة والنقل بحسب المتطلبات القانونية المنطبقة.'),('الاحتفاظ والأمان','تُحفظ البيانات بحسب الحاجة لتشغيل الخدمة والالتزامات القانونية والأمنية. لم يُحدد في هذه النسخة جدول معلن لمدد الاحتفاظ لكل نوع من البيانات. نستخدم وسائل حماية مناسبة للتشغيل، لكن لا توجد خدمة إلكترونية خالية من المخاطر.'),('حقوقك والتواصل','تقدر تطلب الوصول لبياناتك أو تصحيحها أو حذفها أو الاعتراض على معالجتها حسب الحقوق والقيود القانونية المنطبقة. ارسل طلبك من <a href="/feedback">رايك يهمنا</a> واختر «خصوصية وحساب». قد نحتاج للتحقق من هويتك قبل المعالجة؛ لا تضع كلمة المرور في الطلب. يمكن الرجوع إلى <a href="https://www.pdp.gov.bh/" target="_blank" rel="noopener noreferrer">جهة حماية البيانات الشخصية في البحرين</a>.'),('تحديث السياسة','قد تتغير السياسة مع تطوير الخدمة. سيتم تعديل تاريخ آخر تحديث عند نشر تغييرات جوهرية.')]
 TERMS=[('قبول الشروط','باستخدامك صيدة، فإنك تستخدم الخدمة وفق هذي الشروط وسياسة الخصوصية. استخدم حسابك بمسؤولية ولا تنتحل هوية أحد. خصائص صيدة AI مخصصة لمن يبلغون 18 سنة فأكثر وفق شروط مزود الخدمة.'),('دور صيدة','صيدة منصة معلومات ومقارنة أسعار ومتابعة عروض، وليست متجرًا أو جهة دفع أو شحن. أي شراء من متجر خارجي يخضع لشروطه.'),('الأسعار والكوبونات','الأسعار وتاريخها مبنيان على آخر قراءات متاحة وقد تتأخر أو تخطئ. تحقق من السعر والمخزون والشحن والضريبة قبل الشراء. الكوبونات قد تنتهي أو تخضع لشروط خاصة.'),('الاستهداف والتنبيهات','تصل التنبيهات عندما ينجح الفحص وتتحقق إعدادات المراقبة، وتعتمد على توفر الموقع والمتاجر وتيليجرام. لا نضمن رصد كل تغير أو وصول كل تنبيه في لحظته.'),('الحساب والاستعمال المقبول','حافظ على بيانات الدخول، ولا تستعمل الخدمة لإرسال رسائل مزعجة أو إساءة أو احتيال أو محاولة الوصول لحسابات الغير أو تعطيل الأنظمة. قد يوقف الوصول عند إساءة الاستخدام بما لا يخالف الحقوق القانونية.'),('سوق المستعمل','أنت مسؤول عن صحة وصف الغرض والصور وحقك في عرضه. يمنع نشر إعلانات مخالفة للقانون أو احتيالية. القبول المبدئي لعرض السعر لا يعني أن صيدة نفذت عملية البيع أو ضمنت البائع.'),('حقوق المحتوى','تبقى حقوق العلامات التجارية وصور المنتجات لأصحابها. لا تستخدم محتوى الغير بما يخالف حقوقه. ظهور متجر في صيدة لا يعني شراكة رسمية معه.'),('مساعد الذكاء الاصطناعي','قد تكون الإجابات غير دقيقة أو قديمة ولا تُعد استشارة مهنية. تحقّق من المعلومات المهمة والمواصفات والأسعار، ولا ترسل بيانات حساسة. يخضع الاستخدام لحدود الخدمة المتاحة.'),('المسؤولية والقانون','تطبق الحقوق والالتزامات وفق القوانين المنطبقة، بما فيها قوانين مملكة البحرين حيث تنطبق. لا يقصد من الشروط استبعاد أي حق إلزامي للمستهلك أو للبيانات الشخصية.'),('التواصل والتغييرات','قد نحدّث الخدمة والشروط. لأي اقتراح أو شكوى أو طلب متعلق بحسابك، استخدم <a href="/feedback">رايك يهمنا</a>.')]
 DISCLAIMER=[('السعر النهائي عند المتجر','صيدة تعرض آخر سعر مرصود، مو عرض بيع ملزم. قد يختلف السعر والمخزون ومصاريف التوصيل وشروط الكوبون عند فتح صفحة المتجر.'),('مؤشر الصيدة','المؤشر مبني على سجل القراءات المتوفر؛ إذا البيانات قليلة أو قديمة فالنتيجة محدودة. لا تعتبره شهادة بأن السعر هو الأقل في السوق.'),('روابط المتاجر','قد تحتوي بعض الروابط على تتبع أو عمولة إذا كان التسويق بالعمولة مفعلاً. راجع سياسة المتجر عند الانتقال إليه. صيدة لا تدير الدفع أو الشحن في المتاجر الخارجية.'),('المستعمل','عاين الغرض بمكان آمن وتأكد من حالته وملكيته. لا ترسل مبالغ مسبقة لشخص ما تعرفه. البائع والمشتري مسؤولان عن اتفاقهما، وصيدة لا تضمن الصفقة.'),('مساعد صيدة AI','مساعد آلي قد يخطئ أو يعرض بيانات قديمة. لا تعتمد عليه وحده في القرارات المهمة. تحقق من الأسعار والمواصفات عند المصدر الأصلي.')]
 
@@ -534,201 +534,51 @@ CSS += r"""
 </style>
 """
 
-CSS += r"""
-<style id="seeda-v7-mobile-gallery-notifications">
-/* Keep the document inside the device viewport; only explicitly designed strips may scroll sideways. */
-html,body{width:100%;max-width:100%;overflow-x:hidden!important;overscroll-behavior-x:none;-webkit-text-size-adjust:100%;touch-action:pan-y}
-body{background-attachment:scroll!important}
-.container,main.container,.navbar,.navbar-inner,main,.hero-box,.hero-showcase,.used-detail-layout,.used-detail-gallery,.used-detail-info{min-width:0;max-width:100%}
-main.container{width:100%;overflow-x:clip}
-.hero-box{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr)}
-.hero-box>*{min-width:0}
-.nav-links,#navActionsStrip.nav-actions{touch-action:pan-x;overscroll-behavior-x:contain}
-/* Used-market images carry a visible Seeda mark, including older listings. */
-.used-photo-wrap{position:relative;display:block;min-width:0;overflow:hidden;border-radius:inherit}
-.used-photo-wrap>img{display:block;width:100%;height:100%;object-fit:cover}
-.used-photo-watermark{position:absolute;right:7px;bottom:7px;z-index:4;width:42px;height:42px;object-fit:contain!important;padding:2px;border-radius:8px;background:rgba(255,255,255,.84);box-shadow:0 2px 10px #0005;opacity:.94;pointer-events:none}
-.used-photo-watermark.is-small{width:27px;height:27px;right:4px;bottom:4px;border-radius:6px}
-.used-detail-main-image{position:relative;cursor:zoom-in;touch-action:pan-y}
-.used-detail-main-image .used-photo-watermark{width:56px;height:56px;right:13px;bottom:13px}
-.used-detail-thumbnails button{position:relative;display:block;width:68px;height:68px;padding:0;border:1px solid var(--border-color);border-radius:12px;overflow:hidden;background:#fff;cursor:pointer;flex:0 0 68px}
-.used-detail-thumbnails button img{width:100%;height:100%;object-fit:contain!important;padding:3px}
-.used-detail-thumbnails button[aria-current="true"]{border:2px solid var(--bh-red-bright);box-shadow:0 0 0 2px #ff375722}
-.used-gallery-modal[hidden]{display:none!important}
-.used-gallery-modal{position:fixed;inset:0;z-index:20050;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));background:rgba(3,7,18,.96);color:#fff;overscroll-behavior:contain;touch-action:pan-y}
-.used-gallery-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.used-gallery-toolbar button,.used-gallery-nav button{min-width:42px;min-height:42px;border:1px solid #ffffff35;border-radius:12px;background:#ffffff18;color:#fff;font:800 14px Cairo,sans-serif;cursor:pointer}
-.used-gallery-count{font-weight:900;font-size:.85rem;color:#e5e7eb}
-.used-gallery-stage{position:relative;min-height:0;display:grid;place-items:center;overflow:hidden;touch-action:pan-y}
-.used-gallery-stage img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;transform:scale(1);transform-origin:center;transition:transform .2s ease;user-select:none;-webkit-user-drag:none}
-.used-gallery-stage img.is-zoomed{transform:scale(2);cursor:zoom-out}
-.used-gallery-nav{display:flex;align-items:center;justify-content:center;gap:12px}
-.used-gallery-nav button{padding:0 16px}
-/* Notification panel is placed above the page layer and stays clickable on touch screens. */
-#seedaNoticePanel.seeda-notice-panel{position:fixed!important;top:88px;right:12px;left:auto;width:min(380px,calc(100vw - 24px));max-height:min(68dvh,540px);z-index:20040;overflow:hidden;pointer-events:auto;box-shadow:0 22px 70px #0008}
-#seedaNoticePanel .seeda-notice-list{min-height:0;max-height:min(54dvh,430px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
-#seedaNoticeBell{position:relative;z-index:2;pointer-events:auto;touch-action:manipulation}
-/* iPhone Add-to-Home-Screen helper. */
-.seeda-ios-install-backdrop[hidden]{display:none!important}
-.seeda-ios-install-backdrop{position:fixed;inset:0;z-index:30000;display:grid;place-items:center;padding:18px;background:rgba(2,6,23,.72)}
-.seeda-ios-install-card{width:min(420px,100%);padding:20px;border:1px solid var(--border-color);border-radius:22px;background:var(--bg-card);color:var(--text-primary);box-shadow:0 24px 70px #0008;direction:rtl}
-.seeda-ios-install-card h2{font-size:1.15rem;font-weight:900;margin-bottom:8px}
-.seeda-ios-install-card p,.seeda-ios-install-card li{color:var(--text-secondary);font-size:.86rem;line-height:1.8}
-.seeda-ios-install-card ol{padding-inline-start:22px;margin:10px 0 16px}
-.seeda-ios-install-card button{width:100%;min-height:44px;border:0;border-radius:12px;background:linear-gradient(135deg,#ce1126,#a10d24);color:#fff;font:900 14px Cairo,sans-serif}
-@media(max-width:640px){
-  html,body{overflow-x:hidden!important;touch-action:pan-y!important}
-  body{background:var(--bg-main)!important;background-image:none!important;background-attachment:scroll!important}
-  .container,main.container{width:100%!important;max-width:100%!important;min-width:0!important;padding-inline:10px!important}
-  .hero-box{grid-template-columns:minmax(0,1fr)!important;overflow:hidden!important;background:linear-gradient(135deg,rgba(206,17,38,.10),var(--bg-surface) 72%)!important}
-  .hero-box::before,.hero-box::after{display:none!important;content:none!important;animation:none!important}
-  .hero-title,.hero-desc,.hero-showcase,.hero-stats{min-width:0;max-width:100%;overflow-wrap:anywhere}
-  .categories-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}
-  .categories-grid .cat-card{width:100%!important;min-width:0!important;min-height:100px!important;padding:8px 6px!important;gap:5px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;text-align:center!important}
-  .categories-grid .cat-card>div{width:100%!important;min-width:0!important;display:flex!important;flex-direction:column!important;align-items:center!important;gap:5px!important}
-  .categories-grid .cat-card strong,.categories-grid .cat-card h3,.categories-grid .cat-card span{display:block!important;max-width:100%!important;font-size:clamp(.61rem,2.35vw,.75rem)!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important;text-align:center!important}
-  .categories-grid .cat-badge-icon{width:34px!important;height:34px!important;flex:0 0 34px!important;font-size:.95rem!important}
-  .categories-grid .cat-arrow{display:none!important}
-  .stores-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
-  .stores-grid .store-card{min-width:0!important;width:100%!important;padding:7px 4px!important;overflow:hidden!important}
-  .stores-grid .store-card strong,.stores-grid .store-card h3,.stores-grid .store-card .store-name{font-size:clamp(.56rem,2.15vw,.68rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
-  .used-photo-watermark{width:34px;height:34px;right:5px;bottom:5px}
-  .used-detail-main-image .used-photo-watermark{width:46px;height:46px;right:9px;bottom:9px}
-  #seedaNoticePanel.seeda-notice-panel{top:76px;right:8px;left:8px;width:auto;max-height:66dvh}
+
+CSS += r'''
+<style id="seeda-v71-ios-admin-gallery">
+@supports (-webkit-touch-callout:none) {
+  @media (display-mode:standalone) {
+    html,body{min-height:100%;width:100%;max-width:100vw;overflow-x:clip;overscroll-behavior-x:none}
+    .navbar{position:sticky!important;top:env(safe-area-inset-top,0px)!important;z-index:10020!important;
+      -webkit-backdrop-filter:none!important;backdrop-filter:none!important;filter:none!important;
+      background:var(--bg-surface)!important;transform:none!important;isolation:isolate}
+    .navbar::before,.navbar::after{pointer-events:none}
+    .navbar *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+  }
 }
-@media(prefers-reduced-motion:reduce){.used-gallery-stage img{transition:none!important}}
+.target-card-actions{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:6px!important;align-items:stretch!important;width:100%;min-width:0;margin-top:8px}
+.target-card-actions>*{display:flex!important;align-items:center!important;justify-content:center!important;min-width:0!important;max-width:100%!important;min-height:42px!important;padding:7px 5px!important;font-size:.74rem!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
+.target-card-actions .btn-hist{width:100%!important}
+@media(max-width:420px){.target-card-actions{grid-template-columns:1fr 1fr 1fr!important;gap:4px!important}.target-card-actions>*{font-size:.66rem!important;padding:6px 3px!important;min-height:40px!important}}
+html,body{max-width:100vw;overflow-x:clip;overscroll-behavior-x:none}
+@media(max-width:640px){.container,main,.navbar,.navbar-inner,.seeda-play-hub{min-width:0!important;max-width:100vw!important}}
+.used-detail-main-image{position:relative;cursor:zoom-in}
+.used-detail-main-image img{cursor:zoom-in}
+.used-zoom-hint{position:absolute;bottom:12px;left:12px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,.78);color:#fff;font-size:.72rem;font-weight:800;pointer-events:none}
+.used-detail-thumbnails img{cursor:pointer}
+.used-detail-thumbnails img.is-active{border:2px solid var(--bh-red-bright)!important;box-shadow:0 0 0 3px rgba(244,63,104,.15)}
+#usedGalleryModal[hidden]{display:none!important}
+#usedGalleryModal{position:fixed;inset:0;z-index:20000;background:rgba(2,6,23,.94);display:flex;align-items:center;justify-content:center;padding:22px;touch-action:pan-y}
+#usedGalleryModal .ug-stage{position:relative;display:flex;align-items:center;justify-content:center;width:min(100%,1100px);height:min(100%,850px)}
+#usedGalleryModal img{display:block;max-width:100%;max-height:100%;object-fit:contain;border-radius:12px;user-select:none;-webkit-user-drag:none}
+#usedGalleryModal button{position:absolute;z-index:2;border:1px solid #ffffff55;background:#111827d9;color:#fff;border-radius:999px;min-width:44px;min-height:44px;font-size:1.25rem;font-weight:900;display:grid;place-items:center}
+#usedGalleryClose{top:8px;right:8px}
+#usedGalleryPrev{left:8px;top:50%;transform:translateY(-50%)}
+#usedGalleryNext{right:8px;top:50%;transform:translateY(-50%)}
+#usedGalleryCount{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);padding:6px 12px;border-radius:999px;background:#111827d9;color:#fff;font-size:.8rem}
+.used-image-missing{display:grid;place-items:center;min-height:150px;color:var(--text-secondary);font-weight:800}
+.used-photo-preview{display:flex;gap:9px;flex-wrap:wrap;margin-top:10px}
+.used-photo-preview img{width:82px;height:82px;object-fit:cover;border:1px solid var(--border-color);border-radius:12px;background:#fff}
+#seedaIOSInstallGuide{position:fixed;inset:0;z-index:30000;background:rgba(2,6,23,.78);display:grid;place-items:center;padding:18px;direction:rtl}
+#seedaIOSInstallGuide .seeda-ios-guide-card{position:relative;width:min(100%,430px);padding:24px;border-radius:22px;background:var(--bg-surface);border:1px solid var(--border-color);box-shadow:0 25px 80px #0008;color:var(--text-primary)}
+#seedaIOSInstallGuide h2{font-size:1.25rem;font-weight:900;margin:8px 0}
+#seedaIOSInstallGuide p,#seedaIOSInstallGuide li{color:var(--text-secondary);line-height:1.9}
+#seedaIOSInstallGuide ol{padding-right:22px;margin:14px 0}
+#seedaIOSInstallGuide .seeda-ios-guide-icon{font-size:2.2rem}
+#seedaIOSInstallGuide .seeda-ios-guide-close{position:absolute;left:12px;top:12px;width:36px;height:36px;border:0;border-radius:50%;background:var(--bg-input);color:var(--text-primary);font-size:1.4rem}
+#seedaIOSInstallGuide .seeda-ios-guide-done{width:100%;margin-top:8px}
+#seedaIOSInstallGuide .seeda-share-symbol{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:7px;background:#0ea5e9;color:white;font-weight:900}
+@media(max-width:640px){#usedGalleryModal{padding:8px}#usedGalleryModal .ug-stage{width:100%;height:100%}#usedGalleryModal button{min-width:42px;min-height:42px}.used-zoom-hint{bottom:8px;left:8px;font-size:.65rem}}
 </style>
-"""
-
-
-CSS += r"""
-<style id="seeda-v7-mobile-gallery-notifications">
-/* Keep the document inside the device viewport; only explicitly designed strips may scroll sideways. */
-html,body{width:100%;max-width:100%;overflow-x:hidden!important;overscroll-behavior-x:none;-webkit-text-size-adjust:100%;touch-action:pan-y}
-body{background-attachment:scroll!important}
-.container,main.container,.navbar,.navbar-inner,main,.hero-box,.hero-showcase,.used-detail-layout,.used-detail-gallery,.used-detail-info{min-width:0;max-width:100%}
-main.container{width:100%;overflow-x:clip}
-.hero-box{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr)}
-.hero-box>*{min-width:0}
-.nav-links,#navActionsStrip.nav-actions{touch-action:pan-x;overscroll-behavior-x:contain}
-/* Used-market images carry a visible Seeda mark, including older listings. */
-.used-photo-wrap{position:relative;display:block;min-width:0;overflow:hidden;border-radius:inherit}
-.used-photo-wrap>img{display:block;width:100%;height:100%;object-fit:cover}
-.used-photo-watermark{position:absolute;right:7px;bottom:7px;z-index:4;width:42px;height:42px;object-fit:contain!important;padding:2px;border-radius:8px;background:rgba(255,255,255,.84);box-shadow:0 2px 10px #0005;opacity:.94;pointer-events:none}
-.used-photo-watermark.is-small{width:27px;height:27px;right:4px;bottom:4px;border-radius:6px}
-.used-detail-main-image{position:relative;cursor:zoom-in;touch-action:pan-y}
-.used-detail-main-image .used-photo-watermark{width:56px;height:56px;right:13px;bottom:13px}
-.used-detail-thumbnails button{position:relative;display:block;width:68px;height:68px;padding:0;border:1px solid var(--border-color);border-radius:12px;overflow:hidden;background:#fff;cursor:pointer;flex:0 0 68px}
-.used-detail-thumbnails button img{width:100%;height:100%;object-fit:contain!important;padding:3px}
-.used-detail-thumbnails button[aria-current="true"]{border:2px solid var(--bh-red-bright);box-shadow:0 0 0 2px #ff375722}
-.used-gallery-modal[hidden]{display:none!important}
-.used-gallery-modal{position:fixed;inset:0;z-index:20050;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));background:rgba(3,7,18,.96);color:#fff;overscroll-behavior:contain;touch-action:pan-y}
-.used-gallery-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.used-gallery-toolbar button,.used-gallery-nav button{min-width:42px;min-height:42px;border:1px solid #ffffff35;border-radius:12px;background:#ffffff18;color:#fff;font:800 14px Cairo,sans-serif;cursor:pointer}
-.used-gallery-count{font-weight:900;font-size:.85rem;color:#e5e7eb}
-.used-gallery-stage{position:relative;min-height:0;display:grid;place-items:center;overflow:hidden;touch-action:pan-y}
-.used-gallery-stage img{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;transform:scale(1);transform-origin:center;transition:transform .2s ease;user-select:none;-webkit-user-drag:none}
-.used-gallery-stage img.is-zoomed{transform:scale(2);cursor:zoom-out}
-.used-gallery-nav{display:flex;align-items:center;justify-content:center;gap:12px}
-.used-gallery-nav button{padding:0 16px}
-/* Notification panel is placed above the page layer and stays clickable on touch screens. */
-#seedaNoticePanel.seeda-notice-panel{position:fixed!important;top:88px;right:12px;left:auto;width:min(380px,calc(100vw - 24px));max-height:min(68dvh,540px);z-index:20040;overflow:hidden;pointer-events:auto;box-shadow:0 22px 70px #0008}
-#seedaNoticePanel .seeda-notice-list{min-height:0;max-height:min(54dvh,430px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
-#seedaNoticeBell{position:relative;z-index:2;pointer-events:auto;touch-action:manipulation}
-/* iPhone Add-to-Home-Screen helper. */
-.seeda-ios-install-backdrop[hidden]{display:none!important}
-.seeda-ios-install-backdrop{position:fixed;inset:0;z-index:30000;display:grid;place-items:center;padding:18px;background:rgba(2,6,23,.72)}
-.seeda-ios-install-card{width:min(420px,100%);padding:20px;border:1px solid var(--border-color);border-radius:22px;background:var(--bg-card);color:var(--text-primary);box-shadow:0 24px 70px #0008;direction:rtl}
-.seeda-ios-install-card h2{font-size:1.15rem;font-weight:900;margin-bottom:8px}
-.seeda-ios-install-card p,.seeda-ios-install-card li{color:var(--text-secondary);font-size:.86rem;line-height:1.8}
-.seeda-ios-install-card ol{padding-inline-start:22px;margin:10px 0 16px}
-.seeda-ios-install-card button{width:100%;min-height:44px;border:0;border-radius:12px;background:linear-gradient(135deg,#ce1126,#a10d24);color:#fff;font:900 14px Cairo,sans-serif}
-@media(max-width:640px){
-  html,body{overflow-x:hidden!important;touch-action:pan-y!important}
-  body{background:var(--bg-main)!important;background-image:none!important;background-attachment:scroll!important}
-  .container,main.container{width:100%!important;max-width:100%!important;min-width:0!important;padding-inline:10px!important}
-  .hero-box{grid-template-columns:minmax(0,1fr)!important;overflow:hidden!important;background:linear-gradient(135deg,rgba(206,17,38,.10),var(--bg-surface) 72%)!important}
-  .hero-box::before,.hero-box::after{display:none!important;content:none!important;animation:none!important}
-  .hero-title,.hero-desc,.hero-showcase,.hero-stats{min-width:0;max-width:100%;overflow-wrap:anywhere}
-  .categories-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:8px!important}
-  .categories-grid .cat-card{width:100%!important;min-width:0!important;min-height:100px!important;padding:8px 6px!important;gap:5px!important;overflow:hidden!important;display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;text-align:center!important}
-  .categories-grid .cat-card>div{width:100%!important;min-width:0!important;display:flex!important;flex-direction:column!important;align-items:center!important;gap:5px!important}
-  .categories-grid .cat-card strong,.categories-grid .cat-card h3,.categories-grid .cat-card span{display:block!important;max-width:100%!important;font-size:clamp(.61rem,2.35vw,.75rem)!important;line-height:1.3!important;white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important;text-align:center!important}
-  .categories-grid .cat-badge-icon{width:34px!important;height:34px!important;flex:0 0 34px!important;font-size:.95rem!important}
-  .categories-grid .cat-arrow{display:none!important}
-  .stores-grid{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:7px!important}
-  .stores-grid .store-card{min-width:0!important;width:100%!important;padding:7px 4px!important;overflow:hidden!important}
-  .stores-grid .store-card strong,.stores-grid .store-card h3,.stores-grid .store-card .store-name{font-size:clamp(.56rem,2.15vw,.68rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important;text-align:center!important}
-  .used-photo-watermark{width:34px;height:34px;right:5px;bottom:5px}
-  .used-detail-main-image .used-photo-watermark{width:46px;height:46px;right:9px;bottom:9px}
-  #seedaNoticePanel.seeda-notice-panel{top:76px;right:8px;left:8px;width:auto;max-height:66dvh}
-}
-@media(prefers-reduced-motion:reduce){.used-gallery-stage img{transition:none!important}}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-used-photo-fit">
-.deal-thumb.used-card-media{position:relative;overflow:hidden}
-.deal-thumb.used-card-media .used-photo-wrap{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit}
-.deal-thumb.used-card-media .used-photo-wrap>img:first-child{width:100%;height:100%;object-fit:contain;background:#fff}
-.used-detail-thumbnails button .used-photo-watermark{width:23px;height:23px;right:3px;bottom:3px}
-.admin-edit-photo-preview .used-photo-wrap{width:90px;height:90px;flex:0 0 90px;border-radius:10px;background:#fff}
-.admin-edit-photo-preview .used-photo-wrap>img:first-child{width:100%;height:100%;object-fit:contain}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-category-touch">
-html,body{touch-action:pan-x pan-y}
-@media(max-width:640px){
-  html,body{touch-action:pan-x pan-y!important}
-  .cats-strip{max-width:100%;touch-action:pan-x pan-y;overscroll-behavior-x:contain}
-  .cats-strip .cat-card{flex:0 0 clamp(148px,43vw,178px)!important;min-width:0!important;width:clamp(148px,43vw,178px)!important;padding:10px 9px!important;gap:7px!important}
-  .cats-strip .cat-card>div{gap:7px!important;align-items:center!important}
-  .cats-strip .cat-card>div>div:last-child{min-width:0!important;flex:1 1 auto!important}
-  .cats-strip .cat-card>div>div:last-child>div:first-child{font-size:clamp(.68rem,2.8vw,.82rem)!important;line-height:1.25!important;white-space:normal!important;overflow:visible!important;text-overflow:clip!important;overflow-wrap:anywhere!important}
-  .cats-strip .cat-card>div>div:last-child>div:last-child{font-size:clamp(.56rem,2.2vw,.67rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important}
-  .categories-grid .cat-card>div{flex-direction:column!important;align-items:center!important;justify-content:center!important;gap:6px!important}
-  .categories-grid .cat-card>div>div{min-width:0!important;width:100%!important}
-  .categories-grid .cat-card>div>div>div:first-child{font-size:clamp(.68rem,2.8vw,.82rem)!important;line-height:1.25!important;white-space:normal!important;overflow:visible!important;text-overflow:clip!important;overflow-wrap:anywhere!important}
-  .categories-grid .cat-card>div>div>div:last-child{font-size:clamp(.56rem,2.2vw,.67rem)!important;line-height:1.25!important;white-space:normal!important;overflow-wrap:anywhere!important}
-}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-ios-install-button">
-@media(max-width:640px){.nav-actions #seedaInstall.ios-install{font-size:0!important;width:38px!important;min-width:38px!important;height:38px!important}.nav-actions #seedaInstall.ios-install::before{content:"＋"!important;font-size:1.25rem!important}}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-watermark-size-override">
-.used-photo-wrap>img.used-photo-watermark{width:42px!important;height:42px!important;object-fit:contain!important}
-.used-photo-wrap>img.used-photo-watermark.is-small{width:27px!important;height:27px!important}
-.deal-thumb.used-card-media .used-photo-wrap>img.used-photo-watermark{width:42px!important;height:42px!important}
-.admin-edit-photo-preview .used-photo-wrap>img.used-photo-watermark{width:27px!important;height:27px!important}
-.used-gallery-stage,.used-gallery-stage img{touch-action:pan-x pan-y pinch-zoom}
-@media(max-width:640px){.used-photo-wrap>img.used-photo-watermark{width:34px!important;height:34px!important}.used-photo-wrap>img.used-photo-watermark.is-small{width:27px!important;height:27px!important}}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-home-header-wrap">
-/* The last home section has two inline action links; let them wrap so they never widen the mobile layout viewport. */
-main.container>section:last-child{min-width:0;max-width:100%;overflow:hidden}
-main.container>section:last-child .sec-head{min-width:0;max-width:100%;flex-wrap:wrap;gap:9px}
-main.container>section:last-child .sec-head>div:first-child{min-width:0;flex:1 1 220px;max-width:100%}
-main.container>section:last-child .sec-head>div:last-child{min-width:0;max-width:100%;width:100%;display:flex;flex-wrap:wrap!important;gap:8px!important}
-main.container>section:last-child .sec-head>div:last-child a{flex:1 1 135px;min-width:0;max-width:100%;white-space:normal;text-align:center;line-height:1.35}
-</style>
-"""
-
-CSS += r"""
-<style id="seeda-v7-contained-button-effects">
-/* Keep the animated shine pseudo-element inside its own button; otherwise it can enlarge the RTL layout viewport. */
-.btn-primary,.btn-buy{position:relative;overflow:hidden;isolation:isolate}
-.btn-primary::after,.btn-buy::after{pointer-events:none}
-</style>
-"""
+'''

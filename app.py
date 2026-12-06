@@ -35,10 +35,12 @@ except Exception:
     pass
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, ImageDraw, ImageFont
 except Exception:
     Image = None
     ImageOps = None
+    ImageDraw = None
+    ImageFont = None
 
 try:
     from image_service import compress_image as _service_compress_image
@@ -63,8 +65,6 @@ MICROLESS_IMAGES_DIR = STATIC_DIR / "images" / "microless"
 MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 USED_UPLOADS_DIR = STATIC_DIR / "uploads" / "used"
 USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-LOGO_PATH = BASE_DIR / ("logo.webp" if (BASE_DIR / "logo.webp").is_file() else "logo.png")
-USED_WATERMARK_URL = "/logo.webp" if LOGO_PATH.suffix.lower() == ".webp" else "/logo.png"
 
 AIVI_IMAGE_PATH = STATIC_DIR / "aivi_bh.png"
 SOKO_IMAGE_PATH = STATIC_DIR / "soko_bh.png"
@@ -2717,6 +2717,7 @@ def ensure_db_ready():
 async def lifespan(app: FastAPI):
     MICROLESS_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
     USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_used_image_watermarks()
     ensure_aivi_bh_image()
     ensure_soko_bh_image()
     ensure_talabat_mart_bh_image()
@@ -3466,10 +3467,11 @@ def page_targets(request: Request):
                                 <span class="price-now">${escapeHtml(item.current_price_fmt)}</span>
                                 <span style="font-size:0.74rem; color:var(--text-secondary); font-weight:700;">${modeLabel}</span>
                             </div>
-                            <div class="card-actions" style="grid-template-columns: 1fr auto auto;">
+                            <div class="card-actions target-card-actions">
                                 <a href="${escapeHtml(item.product_url)}" target="_blank" rel="noopener" class="btn-buy">فتح المنتج ↗</a>
                                 <button type="button" class="btn-hist" onclick="loadTargetHistory(${item.id})">📊 السجل</button>
-                                <button type="button" class="btn-hist btn-save saved" onclick="deleteTarget(${item.id}, this)">حذف</button>
+                                <button type="button" class="btn-hist" data-share-title="${escapeHtml(item.product_title || item.product_url)}" data-share-price="${escapeHtml(item.current_price_fmt)}" data-share-store="${escapeHtml(item.store_name)}" data-share-url="${escapeHtml(item.product_url)}" onclick="shareDeal(this.dataset.shareTitle,this.dataset.sharePrice,this.dataset.shareStore,this.dataset.shareUrl)">📤 مشاركة</button>
+                                <button type="button" class="btn-hist btn-save saved" onclick="deleteTarget(${item.id}, this)">🗑 حذف</button>
                             </div>
                             <button class="btn-outline" type="button" onclick="editTargetSettings(${item.id})">⚙ إعدادات التنبيه / إيقاف</button>
                             <button class="btn-outline" type="button" onclick="testTargetAlert(${item.id}, this)">🔔 إرسال تنبيه تجريبي</button>
@@ -3683,21 +3685,7 @@ def build_notification_bell_html(user: Optional[dict]) -> str:
     '''
 
 
-NOTIFICATION_WIDGET_SCRIPT = r'''<script>(()=>{
-const bell=document.getElementById('seedaNoticeBell'),panel=document.getElementById('seedaNoticePanel'),badge=document.getElementById('seedaNoticeCount'),list=document.getElementById('seedaNoticeList');
-if(!bell||!panel||!list)return;
-let busy=false;
-const icons={message:'💬',used_offer:'🤝',listing:'📦',price:'🎯',test:'🧪',system:'✨'};
-if(panel.parentElement!==document.body)document.body.append(panel);
-function placePanel(){const r=bell.getBoundingClientRect(),mobile=window.innerWidth<=640;panel.style.position='fixed';panel.style.zIndex='20040';panel.style.top=Math.max(8,Math.min(window.innerHeight-180,r.bottom+8))+'px';if(mobile){panel.style.left='8px';panel.style.right='8px';panel.style.width='auto'}else{panel.style.left='auto';panel.style.right=Math.max(8,window.innerWidth-r.right)+'px';panel.style.width='min(380px,calc(100vw - 24px))'}}
-function badgeCount(n){const count=Math.max(0,Number(n)||0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;bell.classList.toggle('has-unread',count>0)}
-function render(items){list.replaceChildren();if(!items||!items.length){const p=document.createElement('p');p.className='muted notice-empty';p.textContent='ما عندك إشعارات جديدة';list.append(p);return}for(const item of items.slice(0,12)){const row=document.createElement('a');row.className='seeda-notice-item '+(!item.read_at?'unread':'');const icon=document.createElement('span');icon.className='seeda-notice-icon';icon.textContent=icons[item.kind]||'🔔';const copy=document.createElement('span');copy.className='seeda-notice-copy';const title=document.createElement('strong');title.textContent=item.title||'إشعار جديد';const body=document.createElement('small');body.textContent=item.body||'';const time=document.createElement('small');try{time.textContent=new Date(Number(item.created_at)*1000).toLocaleString('ar-BH',{dateStyle:'short',timeStyle:'short'})}catch{time.textContent=''}copy.append(title,body,time);row.append(icon,copy);const link=String(item.link||'');row.href=(link.startsWith('/')&&!link.startsWith('//'))?link:'/notifications';list.append(row)}}
-async function refresh(markSeen){if(busy)return;busy=true;try{const r=await fetch('/api/notifications',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();const d=await r.json();render(d.items||[]);badgeCount(d.unread||0);if(markSeen&&Number(d.unread||0)>0){const m=await fetch('/api/notifications/read',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:'{}'});if(m.ok){badgeCount(0);list.querySelectorAll('.seeda-notice-item').forEach(row=>row.classList.remove('unread'))}}}catch{list.textContent='تعذر تحميل الإشعارات، جرّب مرة ثانية.'}finally{busy=false}}
-function close(){panel.hidden=true;bell.setAttribute('aria-expanded','false')}
-bell.addEventListener('click',async ev=>{ev.preventDefault();ev.stopPropagation();const open=panel.hidden;if(open){placePanel();panel.hidden=false;bell.setAttribute('aria-expanded','true');await refresh(true)}else close()});
-panel.addEventListener('click',ev=>ev.stopPropagation());document.addEventListener('click',ev=>{if(!bell.contains(ev.target)&&!panel.contains(ev.target))close()});document.addEventListener('keydown',ev=>{if(ev.key==='Escape')close()});window.addEventListener('resize',()=>{if(!panel.hidden)placePanel()});window.addEventListener('scroll',()=>{if(!panel.hidden)placePanel()},{passive:true});refresh(false);
-})();</script>'''
-
+NOTIFICATION_WIDGET_SCRIPT = r'''<script>(()=>{const bell=document.getElementById('seedaNoticeBell'),panel=document.getElementById('seedaNoticePanel'),badge=document.getElementById('seedaNoticeCount'),list=document.getElementById('seedaNoticeList'),wrap=document.getElementById('seedaNoticeWrap');if(!bell||!panel||!list)return;let busy=false;const icons={message:'💬',used_offer:'🤝',listing:'📦',price:'🎯',test:'🧪',system:'✨'};function badgeCount(n){const count=Math.max(0,Number(n)||0);badge.textContent=count>99?'99+':String(count);badge.hidden=count===0;bell.classList.toggle('has-unread',count>0)}function render(items){list.replaceChildren();if(!items||!items.length){const p=document.createElement('p');p.className='muted notice-empty';p.textContent='ما عندك إشعارات جديدة';list.append(p);return}for(const item of items.slice(0,12)){const row=document.createElement('a');row.className='seeda-notice-item '+(!item.read_at?'unread':'');const icon=document.createElement('span');icon.className='seeda-notice-icon';icon.textContent=icons[item.kind]||'🔔';const copy=document.createElement('span');copy.className='seeda-notice-copy';const title=document.createElement('strong');title.textContent=item.title||'إشعار جديد';const body=document.createElement('small');body.textContent=item.body||'';const time=document.createElement('small');try{time.textContent=new Date(Number(item.created_at)*1000).toLocaleString('ar-BH',{dateStyle:'short',timeStyle:'short'})}catch{time.textContent=''}copy.append(title,body,time);row.append(icon,copy);const link=String(item.link||'');row.href=(link.startsWith('/')&&!link.startsWith('//'))?link:'/notifications';list.append(row)}}async function refresh(markSeen){if(busy)return;busy=true;try{const r=await fetch('/api/notifications',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();render(d.items||[]);badgeCount(d.unread||0);if(markSeen&&Number(d.unread||0)>0){const m=await fetch('/api/notifications/read',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(m.ok){badgeCount(0);list.querySelectorAll('.seeda-notice-item').forEach(row=>row.classList.remove('unread'))}}}catch{list.textContent='تعذر تحميل الإشعارات، جرّب مرة ثانية.'}finally{busy=false}}bell.addEventListener('click',async ev=>{ev.preventDefault();ev.stopPropagation();const open=panel.hidden;panel.hidden=!open;bell.setAttribute('aria-expanded',String(open));if(open){panel.style.zIndex='10050';if(window.matchMedia&&window.matchMedia('(max-width:640px)').matches){panel.style.position='fixed';panel.style.top='calc(env(safe-area-inset-top, 0px) + 62px)';panel.style.right='10px';panel.style.left='10px';panel.style.width='auto';panel.style.maxHeight='calc(100dvh - 82px)'}await refresh(true)}});document.addEventListener('click',ev=>{if(wrap&&!wrap.contains(ev.target)){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){panel.hidden=true;bell.setAttribute('aria-expanded','false')}});refresh(false);})();</script>'''
 
 
 
@@ -3776,36 +3764,6 @@ def _parse_images_json(raw: Any) -> list[str]:
     return []
 
 
-def _watermark_used_image_bytes(raw_bytes: bytes) -> bytes:
-    """Burn a small Seeda logo into the lower-right corner of every used-market upload."""
-    if Image is None or not LOGO_PATH.is_file():
-        return raw_bytes
-    try:
-        with Image.open(BytesIO(raw_bytes)) as source:
-            if ImageOps is not None:
-                source = ImageOps.exif_transpose(source)
-            base = source.convert("RGBA")
-        with Image.open(LOGO_PATH) as mark_source:
-            mark = mark_source.convert("RGBA")
-        target_w = max(48, int(base.width * 0.12))
-        target_h = max(48, int(base.height * 0.12))
-        mark.thumbnail((target_w, target_h), Image.Resampling.LANCZOS)
-        alpha = mark.getchannel("A").point(lambda value: int(value * 0.92))
-        mark.putalpha(alpha)
-        margin = max(8, int(min(base.size) * 0.025))
-        base.alpha_composite(mark, (max(0, base.width - mark.width - margin), max(0, base.height - mark.height - margin)))
-        output = BytesIO()
-        base.convert("RGB").save(output, format="WEBP", quality=86, method=5)
-        return output.getvalue()
-    except Exception:
-        return raw_bytes
-
-
-def used_watermark_html(small: bool = False) -> str:
-    size_class = " is-small" if small else ""
-    return f'<img class="used-photo-watermark{size_class}" src="{USED_WATERMARK_URL}" alt="صيدة" aria-hidden="true" loading="lazy">'
-
-
 def _delete_used_image_files(images_raw: Any) -> None:
     for img_url in _parse_images_json(images_raw):
         if not img_url.startswith("/static/uploads/used/"):
@@ -3822,69 +3780,233 @@ def _delete_used_image_files(images_raw: Any) -> None:
 
 
 def _save_uploaded_used_image(upload: UploadFile) -> Optional[str]:
+    """Validate, normalize and persist an actual image; never save HEIC bytes with a .jpg suffix."""
     if not upload or not upload.filename:
         return None
-    ctype = (upload.content_type or "").lower()
+    ctype = (upload.content_type or "").lower().split(";", 1)[0].strip()
     ext_orig = Path(upload.filename).suffix.lower()
-    if ctype and not ctype.startswith("image/") and ext_orig not in {".jpg", ".jpeg", ".png", ".webp"}:
+    allowed_ext = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+    allowed_types = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "application/octet-stream"}
+    if ext_orig not in allowed_ext and ctype not in allowed_types:
         return None
-    raw_bytes = upload.file.read()
+    try:
+        raw_bytes = upload.file.read(8 * 1024 * 1024 + 1)
+    except Exception:
+        return None
     if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
         return None
 
     uid = f"{int(time.time())}_{uuid.uuid4().hex[:10]}"
+    USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Prefer Pillow so the saved file is verified, EXIF-rotated, browser-compatible,
+    # and watermarked with the official root logo when that asset exists.
+    if Image is not None:
+        try:
+            with Image.open(BytesIO(raw_bytes)) as probe:
+                probe.verify()
+            with Image.open(BytesIO(raw_bytes)) as source:
+                if ImageOps is not None:
+                    source = ImageOps.exif_transpose(source)
+                if source.mode in ("RGBA", "P", "LA"):
+                    rgba = source.convert("RGBA")
+                    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    background.alpha_composite(rgba)
+                    image = background.convert("RGB")
+                else:
+                    image = source.convert("RGB")
+                if max(image.size) > 1600:
+                    image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+
+                logo_path = BASE_DIR / "logo.png"
+                if logo_path.is_file():
+                    try:
+                        with Image.open(logo_path) as logo_source:
+                            mark = logo_source.convert("RGBA")
+                        max_mark_w = max(54, int(image.width * 0.16))
+                        max_mark_h = max(42, int(image.height * 0.16))
+                        mark.thumbnail((max_mark_w, max_mark_h), Image.Resampling.LANCZOS)
+                        alpha = mark.getchannel("A")
+                        alpha = alpha.point(lambda value: int(value * 0.82))
+                        mark.putalpha(alpha)
+                        canvas = image.convert("RGBA")
+                        margin = max(10, int(min(image.size) * 0.025))
+                        canvas.alpha_composite(mark, (max(margin, image.width - mark.width - margin),
+                                                      max(margin, image.height - mark.height - margin)))
+                        image = canvas.convert("RGB")
+                    except Exception:
+                        pass
+                elif ImageDraw is not None:
+                    try:
+                        draw = ImageDraw.Draw(image, "RGBA")
+                        font_size = max(16, int(image.width * 0.035))
+                        try:
+                            font = ImageFont.truetype("DejaVuSans-Bold.ttf", font_size) if ImageFont else None
+                        except Exception:
+                            font = ImageFont.load_default() if ImageFont else None
+                        label = "صيدة"
+                        bbox = draw.textbbox((0, 0), label, font=font)
+                        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                        pad = max(7, int(font_size * 0.35))
+                        margin = max(10, int(min(image.size) * 0.025))
+                        x0 = max(margin, image.width - tw - pad * 2 - margin)
+                        y0 = max(margin, image.height - th - pad * 2 - margin)
+                        draw.rounded_rectangle((x0, y0, x0 + tw + pad * 2, y0 + th + pad * 2),
+                                               radius=max(6, pad), fill=(15, 23, 42, 175),
+                                               outline=(255, 255, 255, 150), width=1)
+                        draw.text((x0 + pad, y0 + pad), label, font=font, fill=(255, 255, 255, 235))
+                    except Exception:
+                        pass
+
+                out_name = f"{uid}.webp"
+                out_path = USED_UPLOADS_DIR / out_name
+                image.save(out_path, format="WEBP", quality=84, method=4)
+                if out_path.is_file() and out_path.stat().st_size > 100:
+                    return f"/static/uploads/used/{out_name}"
+        except Exception:
+            pass
+
+    # Optional conversion fallback (for example, HEIC on an environment with a
+    # configured image service). Validate the returned extension and output.
     if _service_compress_image is not None:
         try:
             compressed_bytes, ext = _service_compress_image(
-                raw_bytes,
-                output_format="WEBP",
-                quality=82,
-                max_width=1280,
+                raw_bytes, output_format="WEBP", quality=82, max_width=1600
             )
-            final_bytes = _watermark_used_image_bytes(compressed_bytes)
-            clean_ext = str(ext or "webp").lower().lstrip(".")
-            out_name = f"{uid}.webp" if final_bytes != compressed_bytes or clean_ext == "webp" else f"{uid}.{clean_ext}"
-            (USED_UPLOADS_DIR / out_name).write_bytes(final_bytes)
-            return f"/static/uploads/used/{out_name}"
-        except Exception:
-            pass
-
-    if Image is not None:
-        try:
-            with Image.open(BytesIO(raw_bytes)) as im:
-                if ImageOps is not None:
-                    im = ImageOps.exif_transpose(im)
-                if im.mode in ("RGBA", "P", "LA"):
-                    bg = Image.new("RGB", im.size, (255, 255, 255))
-                    if im.mode == "P":
-                        im = im.convert("RGBA")
-                    bg.paste(im, mask=im.split()[-1] if "A" in im.mode else None)
-                    im = bg
-                elif im.mode != "RGB":
-                    im = im.convert("RGB")
-                max_dim = 1280
-                if max(im.size) > max_dim:
-                    im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-                temp = BytesIO()
-                im.save(temp, format="WEBP", quality=84, method=5)
-                final_bytes = _watermark_used_image_bytes(temp.getvalue())
-                out_name = f"{uid}.webp"
+            ext = str(ext or "webp").lower().lstrip(".")
+            if ext not in {"jpg", "jpeg", "png", "webp"}:
+                ext = "webp"
+            if compressed_bytes:
+                if Image is not None:
+                    try:
+                        with Image.open(BytesIO(compressed_bytes)) as converted:
+                            image = converted.convert("RGB")
+                        logo_path = BASE_DIR / "logo.png"
+                        if logo_path.is_file():
+                            try:
+                                with Image.open(logo_path) as logo_source:
+                                    mark = logo_source.convert("RGBA")
+                                mark.thumbnail((max(54, int(image.width * .16)), max(42, int(image.height * .16))), Image.Resampling.LANCZOS)
+                                alpha = mark.getchannel("A").point(lambda value: int(value * .82))
+                                mark.putalpha(alpha)
+                                canvas = image.convert("RGBA")
+                                margin = max(10, int(min(image.size) * .025))
+                                canvas.alpha_composite(mark, (max(margin, image.width-mark.width-margin), max(margin, image.height-mark.height-margin)))
+                                image = canvas.convert("RGB")
+                            except Exception:
+                                pass
+                        elif ImageDraw is not None:
+                            draw = ImageDraw.Draw(image, "RGBA")
+                            font = ImageFont.load_default() if ImageFont else None
+                            label = "صيدة"
+                            bbox = draw.textbbox((0,0), label, font=font)
+                            tw,th=bbox[2]-bbox[0],bbox[3]-bbox[1]
+                            pad=8;margin=max(10,int(min(image.size)*.025))
+                            x0=max(margin,image.width-tw-pad*2-margin);y0=max(margin,image.height-th-pad*2-margin)
+                            draw.rounded_rectangle((x0,y0,x0+tw+pad*2,y0+th+pad*2),radius=8,fill=(15,23,42,175),outline=(255,255,255,150))
+                            draw.text((x0+pad,y0+pad),label,font=font,fill=(255,255,255,235))
+                        out_name = f"{uid}.webp"
+                        out_path = USED_UPLOADS_DIR / out_name
+                        image.save(out_path, format="WEBP", quality=84, method=4)
+                        if out_path.is_file() and out_path.stat().st_size > 100:
+                            return f"/static/uploads/used/{out_name}"
+                    except Exception:
+                        pass
+                out_name = f"{uid}.{ext}"
                 out_path = USED_UPLOADS_DIR / out_name
-                out_path.write_bytes(final_bytes)
-                return f"/static/uploads/used/{out_name}"
+                out_path.write_bytes(compressed_bytes)
+                if out_path.is_file() and out_path.stat().st_size > 100:
+                    return f"/static/uploads/used/{out_name}"
         except Exception:
             pass
 
-    if Image is not None and LOGO_PATH.is_file():
-        final_bytes = _watermark_used_image_bytes(raw_bytes)
-        if final_bytes != raw_bytes:
-            out_name = f"{uid}.webp"
-            (USED_UPLOADS_DIR / out_name).write_bytes(final_bytes)
-            return f"/static/uploads/used/{out_name}"
-    safe_ext = ext_orig if ext_orig in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+    # Without a decoder/converter, only accept files whose bytes match a safe
+    # browser image signature. Unsupported HEIC is rejected instead of mislabelled.
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        safe_ext = ".jpg"
+    elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        safe_ext = ".png"
+    elif len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        safe_ext = ".webp"
+    else:
+        return None
     out_name = f"{uid}{safe_ext}"
-    (USED_UPLOADS_DIR / out_name).write_bytes(raw_bytes)
-    return f"/static/uploads/used/{out_name}"
+    out_path = USED_UPLOADS_DIR / out_name
+    try:
+        out_path.write_bytes(raw_bytes)
+        if out_path.is_file() and out_path.stat().st_size == len(raw_bytes):
+            return f"/static/uploads/used/{out_name}"
+    except Exception:
+        pass
+    return None
+
+
+def _apply_seeda_watermark(image):
+    """Apply a small official logo watermark, with a branded text fallback."""
+    image = image.convert("RGB")
+    logo_path = BASE_DIR / "logo.png"
+    if logo_path.is_file():
+        try:
+            with Image.open(logo_path) as logo_source:
+                mark = logo_source.convert("RGBA")
+            mark.thumbnail((max(54, int(image.width * .16)), max(42, int(image.height * .16))), Image.Resampling.LANCZOS)
+            mark.putalpha(mark.getchannel("A").point(lambda value: int(value * .82)))
+            canvas = image.convert("RGBA")
+            margin = max(10, int(min(image.size) * .025))
+            canvas.alpha_composite(mark, (max(margin, image.width-mark.width-margin),
+                                          max(margin, image.height-mark.height-margin)))
+            return canvas.convert("RGB")
+        except Exception:
+            pass
+    if ImageDraw is not None:
+        try:
+            draw = ImageDraw.Draw(image, "RGBA")
+            font_size = max(16, int(image.width * .035))
+            try:
+                font = ImageFont.truetype("DejaVuSans-Bold.ttf", font_size) if ImageFont else None
+            except Exception:
+                font = ImageFont.load_default() if ImageFont else None
+            label = "صيدة"
+            bbox = draw.textbbox((0, 0), label, font=font)
+            tw, th = bbox[2]-bbox[0], bbox[3]-bbox[1]
+            pad = max(7, int(font_size * .35))
+            margin = max(10, int(min(image.size) * .025))
+            x0 = max(margin, image.width-tw-pad*2-margin)
+            y0 = max(margin, image.height-th-pad*2-margin)
+            draw.rounded_rectangle((x0,y0,x0+tw+pad*2,y0+th+pad*2), radius=max(6,pad),
+                                   fill=(15,23,42,175), outline=(255,255,255,150), width=1)
+            draw.text((x0+pad,y0+pad), label, font=font, fill=(255,255,255,235))
+        except Exception:
+            pass
+    return image
+
+
+def ensure_used_image_watermarks():
+    """One-time migration for used-market images uploaded before watermarking was enforced."""
+    if Image is None:
+        return
+    USED_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    marker = USED_UPLOADS_DIR / ".seeda-watermark-v1"
+    if marker.exists():
+        return
+    for path in USED_UPLOADS_DIR.iterdir():
+        if not path.is_file() or path.name.startswith(".") or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            continue
+        try:
+            with Image.open(path) as source:
+                image = ImageOps.exif_transpose(source) if ImageOps is not None else source.copy()
+                image = _apply_seeda_watermark(image)
+                fmt = {".jpg":"JPEG",".jpeg":"JPEG",".png":"PNG",".webp":"WEBP"}[path.suffix.lower()]
+                temp_path = path.with_name(path.stem + ".watermark-tmp" + path.suffix.lower())
+                save_options = {"quality": 84, "optimize": True} if fmt in {"JPEG","WEBP"} else {"optimize": True}
+                image.save(temp_path, format=fmt, **save_options)
+            os.replace(temp_path, path)
+        except Exception:
+            logging.getLogger(__name__).warning("Used-market watermark migration skipped %s", path.name)
+    try:
+        marker.write_text("v1", encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _clean_bh_phone(raw_phone: str) -> str:
@@ -4077,15 +4199,11 @@ def img_proxy(url: str = Query(..., min_length=5)):
 
 
 @app.get("/favicon.ico", include_in_schema=False)
-def favicon_ico():
-    if LOGO_PATH.exists():
-        media = "image/png" if LOGO_PATH.suffix.lower() == ".png" else "image/webp"
-        return FileResponse(str(LOGO_PATH), media_type=media)
-    return Response(status_code=404)
-
-
 @app.get("/favicon.svg", include_in_schema=False)
-def favicon_svg():
+def favicon():
+    logo_path = BASE_DIR / "logo.png"
+    if logo_path.exists():
+        return FileResponse(str(logo_path), media_type="image/png")
     svg = r"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
       <rect width="64" height="64" rx="16" fill="#CE1126"/>
       <path d="M0 0 H22 L34 10.6 L22 21.3 L34 32 L22 42.6 L34 53.3 L22 64 H0 Z" fill="#FFFFFF"/>
@@ -4096,12 +4214,11 @@ def favicon_svg():
 
 
 @app.get("/logo.png", include_in_schema=False)
-@app.get("/logo.webp", include_in_schema=False)
 def serve_logo():
-    if not LOGO_PATH.exists():
-        return Response(status_code=404)
-    media = "image/png" if LOGO_PATH.suffix.lower() == ".png" else "image/webp"
-    return FileResponse(str(LOGO_PATH), media_type=media, headers={"Cache-Control": "public, max-age=86400"})
+    logo_path = BASE_DIR / "logo.png"
+    if logo_path.exists():
+        return FileResponse(str(logo_path), media_type="image/png")
+    return Response(status_code=404)
 
 
 def normalize_search_text(value: Any) -> str:
@@ -4799,9 +4916,9 @@ def render_layout(
     extra_script: str = "",
     user: Optional[dict] = None,
 ) -> str:
-    has_custom_logo = LOGO_PATH.exists()
+    has_custom_logo = (BASE_DIR / "logo.png").exists()
     logo_visual = (
-        f'<img src="{USED_WATERMARK_URL}" alt="صيدة" class="brand-logo-img" />'
+        '<img src="/logo.png" alt="صيدة" class="brand-logo-img" />'
         if has_custom_logo
         else r"""
         <div class="bahrain-chili-mark" aria-hidden="true">
@@ -4832,7 +4949,7 @@ def render_layout(
 <html lang="ar-BH" dir="rtl" data-theme="dark">
 <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <title>{html.escape(page_title)} | صيدة 🎯</title>
     {sf.seo_head(active_nav, page_title)}
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -6461,6 +6578,14 @@ def render_layout(
             }}, true);
         }}
         enableDragScroll('navActionsStrip');
+        // Keep the page at its designed scale on touch devices; preserve normal one-finger scrolling.
+        ['gesturestart','gesturechange','gestureend'].forEach(type=>document.addEventListener(type,ev=>ev.preventDefault(),{{passive:false,capture:true}}));
+        document.addEventListener('touchstart',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
+        document.addEventListener('touchmove',ev=>{{if(ev.touches&&ev.touches.length>1)ev.preventDefault();}},{{passive:false,capture:true}});
+        let seedaLastTouchEnd=0;
+        document.addEventListener('touchend',ev=>{{const now=Date.now();if(now-seedaLastTouchEnd<330&&!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();seedaLastTouchEnd=now;}},{{passive:false,capture:true}});
+        document.addEventListener('dblclick',ev=>{{if(!ev.target.closest('input,textarea,select,[contenteditable="true"]'))ev.preventDefault();}},true);
+
         function getDecimalsByStore(storeKey) {{
             return ['noon_bh', 'namshi_bh', 'virgin_bh', 'jarir_bh', 'ourshopee_bh'].includes(storeKey) ? 2 : 3;
         }}
@@ -6721,9 +6846,9 @@ def render_layout(
 @app.get("/", response_class=HTMLResponse)
 def page_home(request: Request):
     user = get_current_user(request)
-    has_custom_logo = LOGO_PATH.exists()
+    has_custom_logo = (BASE_DIR / "logo.png").exists()
     orb_logo_html = (
-        f'<img src="{USED_WATERMARK_URL}" alt="صيدة" class="seeda-orb-img" />'
+        '<img src="/logo.png" alt="صيدة" class="seeda-orb-img" />'
         if has_custom_logo
         else r"""
         <svg viewBox="0 0 64 64" class="seeda-orb-svg" aria-hidden="true">
@@ -7276,10 +7401,10 @@ def page_used_market(request: Request):
 
             return `
                 <article class="deal-card">
-                    <a href="/used/${item.id}" class="deal-thumb used-card-media" style="background:var(--bg-input);">
+                    <a href="/used/${item.id}" class="deal-thumb" style="background:var(--bg-input);">
                         <div class="badges-top-right">${condBadge}${negBadge}</div>
                         <span class="badge-store">📍 ${escapeHtml(item.area)}</span>
-                        <span class="used-photo-wrap"><img src="${escapeHtml(item.cover_image)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='/favicon.svg'" /><img class="used-photo-watermark" src="/logo.webp" alt="صيدة" aria-hidden="true" /></span>
+                        <img src="${escapeHtml(item.cover_image)}" alt="${escapeHtml(item.title)}" loading="lazy" onerror="this.src='/favicon.svg'" />
                     </a>
                     <div class="deal-body">
                         <div class="deal-cat">${escapeHtml(item.category)} • ${escapeHtml(item.posted_ago)}</div>
@@ -7447,7 +7572,9 @@ def page_used_new(request: Request, error: str = ""):
 
             <div class="form-group">
                 <label>صور الغرض الحقيقية (لحد 4 صور — بصيغة JPG/PNG/WEBP)</label>
-                <input type="file" name="photos" accept="image/*" multiple />
+                <input type="file" id="usedPhotosInput" name="photos" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple />
+                <div id="usedPhotoPreview" class="used-photo-preview" aria-live="polite"></div>
+                <small class="muted">اختر حتى 4 صور. الصور غير المدعومة أو التي لا يمكن تحويلها ستظهر لك رسالة بدلاً من نشر صورة افتراضية.</small>
             </div>
 
             <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:20px;">
@@ -7457,7 +7584,8 @@ def page_used_new(request: Request, error: str = ""):
         </form>
     </div>
     """
-    return render_layout("أضف إعلان مستعمل", "used", body, user=user)
+    preview_script = r"""<script>(()=>{const input=document.getElementById('usedPhotosInput'),host=document.getElementById('usedPhotoPreview');if(!input||!host)return;let urls=[];input.addEventListener('change',()=>{urls.forEach(URL.revokeObjectURL);urls=[];host.replaceChildren();const files=[...(input.files||[])];if(files.length>4){input.value='';const note=document.createElement('small');note.textContent='الحد الأقصى 4 صور في الإعلان الواحد.';host.append(note);return}for(const file of files){if(!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type)){const note=document.createElement('small');note.textContent='نوع صورة غير مدعوم: '+file.name;host.append(note);continue}const url=URL.createObjectURL(file);urls.push(url);const wrap=document.createElement('div'),img=document.createElement('img'),name=document.createElement('small');img.src=url;img.alt='معاينة '+file.name;name.textContent=file.name;wrap.append(img,name);host.append(wrap)}});window.addEventListener('pagehide',()=>urls.forEach(URL.revokeObjectURL))})();</script>"""
+    return render_layout("أضف إعلان مستعمل", "used", body, extra_script=preview_script, user=user)
 
 
 @app.post("/used/new")
@@ -7501,11 +7629,14 @@ async def post_used_new(
         if active_cnt >= 6:
             return RedirectResponse("/used/new?error=" + quote("وصلت للحد الأقصى (6 إعلانات نشطة أو قيد المراجعة)."), status_code=303)
 
+        uploaded_files = [up for up in (photos or []) if up and up.filename][:4]
         saved_paths: list[str] = []
-        for up in (photos or [])[:4]:
+        for up in uploaded_files:
             saved_url = _save_uploaded_used_image(up)
             if saved_url:
                 saved_paths.append(saved_url)
+        if uploaded_files and not saved_paths:
+            return RedirectResponse("/used/new?error=" + quote("تعذر معالجة الصور. ارفع صورة JPG أو PNG أو WEBP واضحة، أو جرّب تحويل صورة HEIC إلى JPG."), status_code=303)
 
         now = time.time()
         cur.execute(
@@ -7618,7 +7749,7 @@ def page_my_used(request: Request, submitted: int = 0):
             parts.append(f"""
                 <article class="wishlist-card">
                     <div style="display:flex; gap:12px; align-items:center;">
-                        <span class="used-photo-wrap" style="width:74px;height:74px;flex:0 0 74px;border-radius:12px;background:#fff;"><img src="{html.escape(cover)}" style="width:74px;height:74px;object-fit:cover;border-radius:12px;background:#fff;" onerror="this.src='/favicon.svg'" />{used_watermark_html(True)}</span>
+                        <img src="{html.escape(cover)}" style="width:74px; height:74px; object-fit:cover; border-radius:12px; background:#fff; flex-shrink:0;" onerror="this.src='/favicon.svg'" />
                         <div style="min-width:0; flex:1;">
                             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:5px;">
                                 <span class="{st_cls}">{st_label}</span>
@@ -7692,19 +7823,12 @@ def page_used_detail(listing_id: int, request: Request):
         body = '<div class="wishlist-empty"><h1>هالإعلان قيد المراجعة حالياً</h1><a href="/used" class="btn-primary" style="margin-top:14px;">تصفح الإعلانات المعتمدة</a></div>'
         return render_layout("إعلان قيد المراجعة", "used", body, user=user)
 
-    imgs = [im for im in _parse_images_json(row.get("images_json")) if str(im).startswith("/static/uploads/used/")]
+    imgs = _parse_images_json(row.get("images_json"))
     main_img = imgs[0] if imgs else "/favicon.svg"
     thumbs_html = "".join(
-        f'<button type="button" data-used-thumb="{i}" aria-label="عرض الصورة {i+1}" aria-current="{"true" if i == 0 else "false"}"><img src="{html.escape(im)}" alt="صورة {i+1}" loading="lazy" onerror="this.src=\'/favicon.svg\'" />{used_watermark_html(True)}</button>'
+        f'<img src="{html.escape(im)}" data-used-image-index="{i}" onclick="selectUsedImage({i})" alt="صورة {i + 1} للمنتج" style="width:68px;height:68px;object-fit:cover;border-radius:10px;cursor:pointer;border:2px solid var(--border-color);background:#fff;" onerror="this.style.display=\'none\'" />'
         for i, im in enumerate(imgs)
     )
-    gallery_json = json.dumps(imgs, ensure_ascii=False).replace("<", "\\u003c")
-    gallery_script = f'''<script>(()=>{{const images={gallery_json};if(!images.length)return;const $=id=>document.getElementById(id),main=$('mainUsedImg'),modal=$('usedGalleryModal'),viewer=$('usedGalleryImage'),count=$('usedGalleryCount'),thumbs=[...document.querySelectorAll('[data-used-thumb]')];if(modal.parentElement!==document.body)document.body.append(modal);let index=0,zoomed=false,startX=0,startY=0,pinchStart=0;function select(i){{index=(i+images.length)%images.length;main.src=images[index];viewer.src=images[index];count.textContent=(index+1)+' / '+images.length;thumbs.forEach((b,n)=>b.setAttribute('aria-current',String(n===index)));zoomed=false;viewer.classList.remove('is-zoomed')}}function open(i=0){{select(i);modal.hidden=false;document.body.style.overflow='hidden';$('usedGalleryClose').focus()}}function close(){{modal.hidden=true;document.body.style.overflow='';}}function zoom(){{zoomed=!zoomed;viewer.classList.toggle('is-zoomed',zoomed);$('usedGalleryZoom').textContent=zoomed?'تصغير':'تكبير'}}$('mainUsedImg').addEventListener('click',()=>open(index));const mainBox=main.closest('.used-detail-main-image');mainBox?.addEventListener('keydown',ev=>{{if(ev.key==='Enter'||ev.key===' '){{ev.preventDefault();open(index)}}}});thumbs.forEach(b=>b.addEventListener('click',()=>select(Number(b.dataset.usedThumb))));$('usedGalleryClose').addEventListener('click',close);$('usedGalleryPrev').addEventListener('click',()=>select(index-1));$('usedGalleryNext').addEventListener('click',()=>select(index+1));$('usedGalleryZoom').addEventListener('click',zoom);viewer.addEventListener('dblclick',zoom);document.addEventListener('keydown',ev=>{{if(modal.hidden)return;if(ev.key==='Escape')close();if(ev.key==='ArrowRight')select(index-1);if(ev.key==='ArrowLeft')select(index+1)}});modal.addEventListener('pointerdown',ev=>{{startX=ev.clientX;startY=ev.clientY}});modal.addEventListener('pointerup',ev=>{{const dx=ev.clientX-startX,dy=ev.clientY-startY;if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy))select(index+(dx<0?1:-1))}});viewer.addEventListener('touchstart',ev=>{{if(ev.touches.length===2){{const a=ev.touches[0],b=ev.touches[1];pinchStart=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)}}}},{{passive:true}});viewer.addEventListener('touchmove',ev=>{{if(ev.touches.length===2&&pinchStart){{const a=ev.touches[0],b=ev.touches[1],dist=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(dist>pinchStart*1.15&&!zoomed)zoom();else if(dist<pinchStart*.85&&zoomed)zoom();pinchStart=dist}}}},{{passive:true}});select(0)}})();</script>'''
-    gallery_modal = f'''<div id="usedGalleryModal" class="used-gallery-modal" role="dialog" aria-modal="true" aria-label="معرض صور المنتج" hidden>
-        <div class="used-gallery-toolbar"><button type="button" id="usedGalleryClose" aria-label="إغلاق المعرض">✕ إغلاق</button><span class="used-gallery-count" id="usedGalleryCount">1 / {len(imgs)}</span><button type="button" id="usedGalleryZoom">تكبير</button></div>
-        <div class="used-gallery-stage"><img id="usedGalleryImage" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or 'صورة المنتج'))}" />{used_watermark_html()}</div>
-        <div class="used-gallery-nav"><button type="button" id="usedGalleryPrev">السابق ←</button><button type="button" id="usedGalleryNext">التالي →</button></div>
-    </div>'''
 
     p_fmt = f"{float(row.get('price') or 0):.3f}".rstrip("0").rstrip(".")
     if "." not in p_fmt:
@@ -7726,12 +7850,11 @@ def page_used_detail(listing_id: int, request: Request):
     {sold_banner}
     <section class="used-detail-layout">
         <div class="used-detail-gallery">
-            <div class="used-detail-main-image" role="button" tabindex="0" aria-label="افتح معرض صور المنتج">
-                <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" onerror="this.src='/favicon.svg'" />
-                {used_watermark_html()}
+            <div class="used-detail-main-image">
+                <img id="mainUsedImg" src="{html.escape(main_img)}" alt="{html.escape(str(row.get('title') or ''))}" onclick="openUsedGallery(Number(this.dataset.index||0))" onerror="this.style.display='none';this.parentElement.classList.add('used-image-missing');this.parentElement.insertAdjacentText('beforeend','الصورة غير متاحة حالياً')" />
+                {"<span class='used-zoom-hint'>اضغط للتكبير والتقليب</span>" if imgs else ""}
             </div>
             <div class="used-detail-thumbnails">{thumbs_html}</div>
-            {gallery_modal}
         </div>
 
         <div class="used-detail-info">
@@ -7766,7 +7889,18 @@ def page_used_detail(listing_id: int, request: Request):
     </section>
     {seeda_v5.seller_panel(listing_id,user,is_owner,row)}
     {sf.used_report_control(listing_id, user, is_owner, row)}
+    <div id="usedGalleryModal" hidden role="dialog" aria-modal="true" aria-label="معرض صور المنتج">
+      <div class="ug-stage">
+        <button id="usedGalleryClose" type="button" aria-label="إغلاق">✕</button>
+        <button id="usedGalleryPrev" type="button" aria-label="الصورة السابقة">‹</button>
+        <img id="usedGalleryImage" alt="صورة مكبرة للمنتج" />
+        <button id="usedGalleryNext" type="button" aria-label="الصورة التالية">›</button>
+        <span id="usedGalleryCount"></span>
+      </div>
+    </div>
     """
+    gallery_json = json.dumps(imgs, ensure_ascii=False).replace("<", "\\u003c")
+    gallery_script = f"""<script>(()=>{{const images={gallery_json};const modal=document.getElementById('usedGalleryModal'),large=document.getElementById('usedGalleryImage'),count=document.getElementById('usedGalleryCount'),main=document.getElementById('mainUsedImg');if(!modal||!large)return;let index=0,touchX=0;window.selectUsedImage=i=>{{if(!images.length)return;index=Math.max(0,Math.min(images.length-1,Number(i)||0));if(main){{main.src=images[index];main.dataset.index=String(index)}}document.querySelectorAll('[data-used-image-index]').forEach(x=>x.classList.toggle('is-active',Number(x.dataset.usedImageIndex)===index))}};function show(){{if(!images.length)return;large.src=images[index];count.textContent=(index+1)+' / '+images.length;document.getElementById('usedGalleryPrev').hidden=images.length<2;document.getElementById('usedGalleryNext').hidden=images.length<2}}window.openUsedGallery=i=>{{if(!images.length)return;index=Math.max(0,Math.min(images.length-1,Number(i)||0));show();modal.hidden=false;document.body.style.overflow='hidden';document.getElementById('usedGalleryClose').focus()}};function close(){{modal.hidden=true;document.body.style.overflow=''}}function move(d){{if(!images.length)return;index=(index+d+images.length)%images.length;show();selectUsedImage(index)}}document.getElementById('usedGalleryClose').onclick=close;document.getElementById('usedGalleryPrev').onclick=()=>move(-1);document.getElementById('usedGalleryNext').onclick=()=>move(1);modal.addEventListener('click',e=>{{if(e.target===modal)close()}});document.addEventListener('keydown',e=>{{if(modal.hidden)return;if(e.key==='Escape')close();if(e.key==='ArrowLeft')move(1);if(e.key==='ArrowRight')move(-1)}});large.addEventListener('touchstart',e=>{{touchX=e.changedTouches[0].clientX}},{{passive:true}});large.addEventListener('touchend',e=>{{const dx=e.changedTouches[0].clientX-touchX;if(Math.abs(dx)>40)move(dx>0?-1:1)}},{{passive:true}});if(images.length)selectUsedImage(0)}})();</script>"""
     return render_layout(str(row.get("title") or "تفاصيل إعلان مستعمل"), "used", body, extra_script=gallery_script, user=user)
 
 
